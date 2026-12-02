@@ -375,7 +375,7 @@ func (c *Client) ListUsersAll(ctx context.Context) ([]User, error) {
 			return nil, err
 		}
 		out = append(out, pageData.Items...)
-		if len(pageData.Items) == 0 || int64(page*pageSize) >= pageData.Total || page >= pageData.Pages {
+		if len(pageData.Items) == 0 || (pageData.Pages > 0 && page >= pageData.Pages) || (pageData.Pages <= 0 && int64(page*pageSize) >= pageData.Total) {
 			break
 		}
 		page++
@@ -440,7 +440,7 @@ func (c *Client) ListActiveUserSubscriptions(ctx context.Context, userID int64) 
 			return nil, c.operationError(OperationErrorAuthoritativeRead, "list subscriptions", fmt.Errorf("unverifiable subscriptions page"))
 		}
 		out = append(out, pageData.Items...)
-		if len(pageData.Items) == 0 || int64(page*pageSize) >= pageData.Total || page >= pageData.Pages {
+		if len(pageData.Items) == 0 || (pageData.Pages > 0 && page >= pageData.Pages) || (pageData.Pages <= 0 && int64(page*pageSize) >= pageData.Total) {
 			break
 		}
 		page++

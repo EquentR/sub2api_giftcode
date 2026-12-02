@@ -27,8 +27,10 @@ type Service struct {
 	concurrencyMu        sync.Mutex
 	auxMu                sync.Mutex
 	resetMu              sync.Mutex
+	balanceScheduleMu    sync.Mutex
 	resetWake            chan struct{}
 	bonusWake            chan struct{}
+	balanceScheduleWake  chan struct{}
 	nowFunc              func() time.Time
 	resetBoundaryLocksMu sync.Mutex
 	resetBoundaryLocks   map[subscriptionResetBoundaryKey]*subscriptionResetBoundaryLock
@@ -72,9 +74,10 @@ func New(cfg *config.RuntimeConfig, store *db.Store, upstream *sub2api.Client, m
 		store:              store,
 		upstream:           upstream,
 		mailer:             mailer,
-		resetWake:          make(chan struct{}, 1),
-		bonusWake:          make(chan struct{}, 1),
-		resetBoundaryLocks: make(map[subscriptionResetBoundaryKey]*subscriptionResetBoundaryLock),
+		resetWake:           make(chan struct{}, 1),
+		bonusWake:           make(chan struct{}, 1),
+		balanceScheduleWake: make(chan struct{}, 1),
+		resetBoundaryLocks:  make(map[subscriptionResetBoundaryKey]*subscriptionResetBoundaryLock),
 	}
 }
 

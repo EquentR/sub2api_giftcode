@@ -1,0 +1,373 @@
+package httpapi
+
+import (
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"sub2api-giftcode/backend/internal/app"
+	"sub2api-giftcode/backend/internal/sub2api"
+)
+
+type toggleRuleRequest struct {
+	Enabled bool `json:"enabled"`
+}
+
+func parseIDParam(c *gin.Context, name string) (int64, bool) {
+	id, err := strconv.ParseInt(c.Param(name), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(c, http.StatusBadRequest, "invalid "+name)
+		return 0, false
+	}
+	return id, true
+}
+
+func parsePageQuery(c *gin.Context) (int, int, bool) {
+	page, ok := parseOptionalIntQuery(c, "page")
+	if !ok {
+		return 0, 0, false
+	}
+	pageSize, ok := parseOptionalIntQuery(c, "page_size")
+	if !ok {
+		return 0, 0, false
+	}
+	return page, pageSize, true
+}
+
+func parseOptionalIntQuery(c *gin.Context, name string) (int, bool) {
+	raw := strings.TrimSpace(c.Query(name))
+	if raw == "" {
+		return 0, true
+	}
+	val, err := strconv.Atoi(raw)
+	if err != nil || val <= 0 {
+		writeError(c, http.StatusBadRequest, "invalid "+name)
+		return 0, false
+	}
+	return val, true
+}
+
+func parseOptionalInt64Query(c *gin.Context, name string) (int64, bool) {
+	raw := strings.TrimSpace(c.Query(name))
+	if raw == "" {
+		return 0, true
+	}
+	val, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || val <= 0 {
+		writeError(c, http.StatusBadRequest, "invalid "+name)
+		return 0, false
+	}
+	return val, true
+}
+
+func (h *Handlers) ListBalanceMgmtUsers(c *gin.Context) {
+	sessionUser, _ := getSessionUser(c)
+	users, err := h.service.ListUpstreamUsersForBalanceMgmt(c.Request.Context(), sessionUser)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeSuccess(c, gin.H{
+		"users":             users,
+		"allowed_platforms": sub2api.AllowedQuotaPlatforms,
+	})
+}
+
+func (h *Handlers) GetUserPlatformQuotas(c *gin.Context) {
+	userID, ok := parseIDParam(c, "userId")
+	if !ok {
+		return
+	}
+	sessionUser, _ := getSessionUser(c)
+	quotas, err := h.service.GetUpstreamUserPlatformQuotas(c.Request.Context(), sessionUser, userID)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeSuccess(c, gin.H{
+		"platform_quotas": quotas,
+	})
+}
+
+func (h *Handlers) PreviewBalanceScheduleNextRuns(c *gin.Context) {
+	var req app.BalanceSchedulePreviewInput
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	previews, err := h.service.PreviewBalanceScheduleNextRuns(req, 5)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeSuccess(c, gin.H{
+		"next_runs": previews,
+	})
+}
+
+func (h *Handlers) ListBalanceScheduleRules(c *gin.Context) {
+	items, err := h.service.ListBalanceScheduleRules(c.Request.Context())
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeSuccess(c, items)
+}
+
+func (h *Handlers) CreateBalanceScheduleRule(c *gin.Context) {
+	var req app.BalanceScheduleRuleInput
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	sessionUser, _ := getSessionUser(c)
+	created, err := h.service.CreateBalanceScheduleRule(c.Request.Context(), sessionUser, req)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeCreated(c, created)
+}
+
+func (h *Handlers) UpdateBalanceScheduleRule(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	var req app.BalanceScheduleRuleInput
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	sessionUser, _ := getSessionUser(c)
+	updated, err := h.service.UpdateBalanceScheduleRule(c.Request.Context(), sessionUser, id, req)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeSuccess(c, updated)
+}
+
+func (h *Handlers) DeleteBalanceScheduleRule(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	sessionUser, _ := getSessionUser(c)
+	if err := h.service.DeleteBalanceScheduleRule(c.Request.Context(), sessionUser, id); err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeSuccess(c, gin.H{"deleted": true})
+}
+
+func (h *Handlers) ToggleBalanceScheduleRule(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	var req toggleRuleRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	sessionUser, _ := getSessionUser(c)
+	updated, err := h.service.ToggleBalanceScheduleRule(c.Request.Context(), sessionUser, id, req.Enabled)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeSuccess(c, updated)
+}
+
+func (h *Handlers) RunBalanceScheduleRuleNow(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	sessionUser, _ := getSessionUser(c)
+	run, err := h.service.TriggerBalanceScheduleRuleNow(c.Request.Context(), sessionUser, id)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeSuccess(c, run)
+}
+
+func (h *Handlers) RunAdhocBalanceOperation(c *gin.Context) {
+	var req app.BalanceOperationAdhocInput
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	sessionUser, _ := getSessionUser(c)
+	run, err := h.service.RunAdhocBalanceOperation(c.Request.Context(), sessionUser, req)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeCreated(c, run)
+}
+
+func (h *Handlers) ListBalanceOperationRuns(c *gin.Context) {
+	page, pageSize, ok := parsePageQuery(c)
+	if !ok {
+		return
+	}
+	ruleID, ok := parseOptionalInt64Query(c, "rule_id")
+	if !ok {
+		return
+	}
+	res, err := h.service.ListBalanceOperationRuns(c.Request.Context(), app.BalanceOperationRunsFilter{
+		RuleID:      ruleID,
+		TriggerType: c.Query("trigger_type"),
+		Status:      c.Query("status"),
+		Page:        page,
+		PageSize:    pageSize,
+	})
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeSuccess(c, res)
+}
+
+func (h *Handlers) ListBalanceOperationRunDetails(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	details, err := h.service.ListBalanceOperationRunDetails(c.Request.Context(), id)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeSuccess(c, details)
+}
+
+func (h *Handlers) RetryFailedBalanceOperationRun(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	sessionUser, _ := getSessionUser(c)
+	run, err := h.service.RetryFailedBalanceOperationRun(c.Request.Context(), sessionUser, id)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeSuccess(c, run)
+}
+
+func (h *Handlers) BatchSetPlatformQuotas(c *gin.Context) {
+	var req app.BatchSetPlatformQuotasInput
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	sessionUser, _ := getSessionUser(c)
+	batch, err := h.service.RunBatchSetPlatformQuotas(c.Request.Context(), sessionUser, req)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeCreated(c, batch)
+}
+
+func (h *Handlers) BatchResetPlatformQuotas(c *gin.Context) {
+	var req app.BatchResetPlatformQuotasInput
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	sessionUser, _ := getSessionUser(c)
+	batch, err := h.service.RunBatchResetPlatformQuotas(c.Request.Context(), sessionUser, req)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeCreated(c, batch)
+}
+
+func (h *Handlers) ListPlatformQuotaBatches(c *gin.Context) {
+	page, pageSize, ok := parsePageQuery(c)
+	if !ok {
+		return
+	}
+	res, err := h.service.ListPlatformQuotaBatches(c.Request.Context(), app.PlatformQuotaBatchesFilter{
+		ActionType: c.Query("action_type"),
+		Status:     c.Query("status"),
+		Page:       page,
+		PageSize:   pageSize,
+	})
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeSuccess(c, res)
+}
+
+func (h *Handlers) ListPlatformQuotaBatchDetails(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	details, err := h.service.ListPlatformQuotaBatchDetails(c.Request.Context(), id)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeSuccess(c, details)
+}
+
+func (h *Handlers) ListBalanceMgmtAuditLogs(c *gin.Context) {
+	page, pageSize, ok := parsePageQuery(c)
+	if !ok {
+		return
+	}
+	startAt, err := parseOptionalRFC3339(c.Query("start_at"))
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "invalid start_at")
+		return
+	}
+	endAt, err := parseOptionalRFC3339(c.Query("end_at"))
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "invalid end_at")
+		return
+	}
+	res, err := h.service.ListBalanceMgmtAuditLogs(c.Request.Context(), app.BalanceMgmtAuditFilter{
+		Category: c.Query("category"),
+		Action:   c.Query("action"),
+		Actor:    c.Query("actor"),
+		Status:   c.Query("status"),
+		Search:   c.Query("search"),
+		StartAt:  startAt,
+		EndAt:    endAt,
+		Page:     page,
+		PageSize: pageSize,
+	})
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeSuccess(c, res)
+}
+
+func parseOptionalRFC3339(raw string) (*time.Time, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	parsed, err := time.Parse(time.RFC3339, trimmed)
+	if err != nil {
+		parsed, err = time.Parse(time.RFC3339Nano, trimmed)
+		if err != nil {
+			return nil, err
+		}
+	}
+	utc := parsed.UTC()
+	return &utc, nil
+}

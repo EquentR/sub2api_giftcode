@@ -33,6 +33,20 @@ const preset = computed(() => {
     direct_charge: { type: 'success', label: '直充' },
     redeem_code: { type: 'info', label: '兑换码' },
     redeem_code_fallback: { type: 'warning', label: '回退发码' },
+    active: { type: 'success', label: '启用中' },
+    revoked: { type: 'danger', label: '已吊销' },
+    running: { type: 'warning', label: '执行中' },
+    completed: { type: 'success', label: '已完成' },
+    completed_with_failures: { type: 'warning', label: '部分失败' },
+    skipped_missed: { type: 'warning', label: '已跳过(错过)' },
+    skipped: { type: 'info', label: '已跳过' },
+    partial_success: { type: 'warning', label: '部分成功' },
+    success: { type: 'success', label: '成功' },
+    succeeded: { type: 'success', label: '成功' },
+    not_requested: { type: 'info', label: '未请求' },
+    idempotent_replay: { type: 'info', label: '幂等重放' },
+    auth_failed: { type: 'danger', label: '鉴权失败' },
+    bad_request: { type: 'warning', label: '参数错误' },
   }
   return map[key] ?? { type: 'info', label: key || '未知' }
 })

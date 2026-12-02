@@ -485,6 +485,238 @@ CREATE TABLE IF NOT EXISTS aux_scheduler_dispatch_logs (
 
 CREATE INDEX IF NOT EXISTS idx_aux_scheduler_dispatch_logs_rule_id
   ON aux_scheduler_dispatch_logs(rule_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS balance_schedule_rules (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  mode TEXT NOT NULL CHECK (mode IN ('reset_set', 'add', 'reclaim_zero')),
+  amount REAL NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT '',
+  schedule_type TEXT NOT NULL CHECK (schedule_type IN ('monthly', 'weekly', 'daily', 'cron')),
+  timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+  day_of_month INTEGER NOT NULL DEFAULT 1,
+  weekday INTEGER NOT NULL DEFAULT 1,
+  interval_value INTEGER NOT NULL DEFAULT 1,
+  time_of_day TEXT NOT NULL DEFAULT '00:00:00',
+  anchor_date TEXT NOT NULL DEFAULT '',
+  cron_expr TEXT NOT NULL DEFAULT '',
+  target_scope TEXT NOT NULL DEFAULT 'all' CHECK (target_scope IN ('all', 'selected')),
+  exclude_admin INTEGER NOT NULL DEFAULT 1,
+  exclude_disabled INTEGER NOT NULL DEFAULT 1,
+  selected_user_ids_json TEXT NOT NULL DEFAULT '[]',
+  excluded_user_ids_json TEXT NOT NULL DEFAULT '[]',
+  reset_platform_quotas INTEGER NOT NULL DEFAULT 0,
+  reset_platforms_json TEXT NOT NULL DEFAULT '[]',
+  next_run_at TEXT NULL,
+  last_run_at TEXT NULL,
+  last_run_status TEXT NOT NULL DEFAULT '',
+  created_by_upstream_user_id INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_balance_schedule_rules_enabled_next
+  ON balance_schedule_rules(enabled, next_run_at, id);
+
+CREATE TABLE IF NOT EXISTS balance_operation_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_key TEXT NOT NULL UNIQUE,
+  rule_id INTEGER NULL,
+  rule_name_snapshot TEXT NOT NULL DEFAULT '',
+  trigger_type TEXT NOT NULL CHECK (trigger_type IN ('scheduled', 'manual_rule', 'manual_adhoc')),
+  mode TEXT NOT NULL CHECK (mode IN ('reset_set', 'add', 'reclaim_zero')),
+  amount REAL NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT '',
+  reset_platform_quotas INTEGER NOT NULL DEFAULT 0,
+  reset_platforms_json TEXT NOT NULL DEFAULT '[]',
+  target_config_json TEXT NOT NULL DEFAULT '{}',
+  operator_upstream_user_id INTEGER NOT NULL DEFAULT 0,
+  operator_email TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'completed_with_failures', 'failed', 'skipped_missed')),
+  total_users INTEGER NOT NULL DEFAULT 0,
+  matched_users INTEGER NOT NULL DEFAULT 0,
+  succeeded_users INTEGER NOT NULL DEFAULT 0,
+  failed_users INTEGER NOT NULL DEFAULT 0,
+  skipped_users INTEGER NOT NULL DEFAULT 0,
+  total_reclaimed_amount REAL NOT NULL DEFAULT 0,
+  total_granted_amount REAL NOT NULL DEFAULT 0,
+  error_message TEXT NOT NULL DEFAULT '',
+  scheduled_at TEXT NULL,
+  started_at TEXT NOT NULL,
+  completed_at TEXT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_balance_operation_runs_created
+  ON balance_operation_runs(created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_balance_operation_runs_rule
+  ON balance_operation_runs(rule_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS balance_operation_run_details (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL REFERENCES balance_operation_runs(id) ON DELETE CASCADE,
+  detail_key TEXT NOT NULL UNIQUE,
+  upstream_user_id INTEGER NOT NULL,
+  email TEXT NOT NULL DEFAULT '',
+  username TEXT NOT NULL DEFAULT '',
+  user_role TEXT NOT NULL DEFAULT '',
+  user_status TEXT NOT NULL DEFAULT '',
+  before_balance REAL NOT NULL DEFAULT 0,
+  after_balance REAL NOT NULL DEFAULT 0,
+  reclaimed_amount REAL NOT NULL DEFAULT 0,
+  granted_amount REAL NOT NULL DEFAULT 0,
+  balance_status TEXT NOT NULL CHECK (balance_status IN ('success', 'failed', 'skipped')),
+  balance_error TEXT NOT NULL DEFAULT '',
+  quota_reset_status TEXT NOT NULL CHECK (quota_reset_status IN ('not_requested', 'success', 'failed', 'skipped')),
+  quota_reset_detail_json TEXT NOT NULL DEFAULT '[]',
+  quota_reset_error TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL CHECK (status IN ('success', 'failed', 'skipped')),
+  upstream_reference_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_balance_operation_run_details_run
+  ON balance_operation_run_details(run_id, id ASC);
+
+CREATE TABLE IF NOT EXISTS platform_quota_batches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  batch_key TEXT NOT NULL UNIQUE,
+  action_type TEXT NOT NULL CHECK (action_type IN ('set_limits', 'reset_windows')),
+  request_json TEXT NOT NULL DEFAULT '{}',
+  operator_upstream_user_id INTEGER NOT NULL DEFAULT 0,
+  operator_email TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'completed_with_failures', 'failed')),
+  total_users INTEGER NOT NULL DEFAULT 0,
+  matched_users INTEGER NOT NULL DEFAULT 0,
+  succeeded_users INTEGER NOT NULL DEFAULT 0,
+  failed_users INTEGER NOT NULL DEFAULT 0,
+  skipped_users INTEGER NOT NULL DEFAULT 0,
+  error_message TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  completed_at TEXT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_platform_quota_batches_created
+  ON platform_quota_batches(created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS platform_quota_batch_details (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  batch_id INTEGER NOT NULL REFERENCES platform_quota_batches(id) ON DELETE CASCADE,
+  detail_key TEXT NOT NULL UNIQUE,
+  upstream_user_id INTEGER NOT NULL,
+  email TEXT NOT NULL DEFAULT '',
+  username TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL CHECK (status IN ('success', 'failed', 'skipped')),
+  before_quotas_json TEXT NOT NULL DEFAULT '[]',
+  after_quotas_json TEXT NOT NULL DEFAULT '[]',
+  result_detail_json TEXT NOT NULL DEFAULT '[]',
+  error_message TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_platform_quota_batch_details_batch
+  ON platform_quota_batch_details(batch_id, id ASC);
+
+CREATE TABLE IF NOT EXISTS oa_app_secrets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  secret_prefix TEXT NOT NULL,
+  secret_hash TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL CHECK (status IN ('active', 'disabled', 'revoked')),
+  last_used_at TEXT NULL,
+  revoked_at TEXT NULL,
+  created_by_upstream_user_id INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_oa_app_secrets_status
+  ON oa_app_secrets(status, id DESC);
+
+CREATE TABLE IF NOT EXISTS oa_balance_recharges (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_no TEXT NOT NULL UNIQUE,
+  app_secret_id INTEGER NOT NULL,
+  app_secret_name_snapshot TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL,
+  upstream_user_id INTEGER NOT NULL,
+  username TEXT NOT NULL DEFAULT '',
+  amount REAL NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  reset_platform_quotas INTEGER NOT NULL DEFAULT 0,
+  reset_platforms_json TEXT NOT NULL DEFAULT '[]',
+  request_digest TEXT NOT NULL,
+  upstream_code TEXT NOT NULL DEFAULT '',
+  upstream_code_id INTEGER NULL,
+  balance_status TEXT NOT NULL CHECK (balance_status IN ('pending', 'succeeded', 'failed')),
+  quota_reset_status TEXT NOT NULL CHECK (quota_reset_status IN ('not_requested', 'succeeded', 'failed', 'skipped')),
+  quota_reset_detail_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL CHECK (status IN ('pending', 'succeeded', 'partial_success', 'failed')),
+  error_message TEXT NOT NULL DEFAULT '',
+  month_key_utc8 TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_oa_recharges_user_month_status
+  ON oa_balance_recharges(upstream_user_id, month_key_utc8, balance_status);
+
+CREATE INDEX IF NOT EXISTS idx_oa_recharges_created_at
+  ON oa_balance_recharges(created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS oa_api_call_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  app_secret_id INTEGER NULL,
+  app_secret_name TEXT NOT NULL DEFAULT '',
+  endpoint TEXT NOT NULL,
+  http_method TEXT NOT NULL,
+  order_no TEXT NOT NULL DEFAULT '',
+  target_email TEXT NOT NULL DEFAULT '',
+  request_summary_json TEXT NOT NULL DEFAULT '{}',
+  http_status INTEGER NOT NULL DEFAULT 0,
+  result_status TEXT NOT NULL DEFAULT '',
+  error_message TEXT NOT NULL DEFAULT '',
+  client_ip TEXT NOT NULL DEFAULT '',
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_oa_api_call_logs_created
+  ON oa_api_call_logs(created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_oa_api_call_logs_secret
+  ON oa_api_call_logs(app_secret_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS balance_mgmt_audit_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  category TEXT NOT NULL,
+  action TEXT NOT NULL,
+  actor_type TEXT NOT NULL,
+  actor_id INTEGER NOT NULL DEFAULT 0,
+  actor_label TEXT NOT NULL DEFAULT '',
+  target_type TEXT NOT NULL DEFAULT '',
+  target_id TEXT NOT NULL DEFAULT '',
+  target_label TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  before_json TEXT NOT NULL DEFAULT '',
+  after_json TEXT NOT NULL DEFAULT '',
+  metadata_json TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'success',
+  error_message TEXT NOT NULL DEFAULT '',
+  client_ip TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_bm_audit_category_created
+  ON balance_mgmt_audit_logs(category, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_bm_audit_created
+  ON balance_mgmt_audit_logs(created_at DESC, id DESC);
 `
 
 func (s *Store) Migrate(ctx context.Context) error {

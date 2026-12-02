@@ -12,6 +12,8 @@ import AdminAuxSchedulerView from '@/views/AdminAuxSchedulerView.vue'
 import AdminTiersView from '@/views/AdminTiersView.vue'
 import AdminCompensationView from '@/views/AdminCompensationView.vue'
 import AdminResetBonusView from '@/views/AdminResetBonusView.vue'
+import AdminBalanceManagementView from '@/views/AdminBalanceManagementView.vue'
+import AdminOAIntegrationView from '@/views/AdminOAIntegrationView.vue'
 
 const router = createRouter({
   history: createWebHistory(),
@@ -30,6 +32,8 @@ const router = createRouter({
     { path: '/admin/tiers', name: 'admin-tiers', component: AdminTiersView, meta: { requiresAuth: true, requiresAdmin: true } },
     { path: '/admin/compensation', name: 'admin-compensation', component: AdminCompensationView, meta: { requiresAuth: true, requiresAdmin: true } },
     { path: '/admin/reset-bonuses', name: 'admin-reset-bonuses', component: AdminResetBonusView, meta: { requiresAuth: true, requiresAdmin: true } },
+    { path: '/admin/balance-management', name: 'admin-balance-management', component: AdminBalanceManagementView, meta: { requiresAuth: true, requiresAdmin: true } },
+    { path: '/admin/oa-integration', name: 'admin-oa-integration', component: AdminOAIntegrationView, meta: { requiresAuth: true, requiresAdmin: true } },
   ],
 })
 

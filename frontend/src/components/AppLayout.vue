@@ -50,6 +50,14 @@
           <el-icon><Present /></el-icon>
           <span>重置次数赠送</span>
         </el-menu-item>
+        <el-menu-item v-if="session.isAdmin" index="/admin/balance-management">
+          <el-icon><Money /></el-icon>
+          <span>余额与限额</span>
+        </el-menu-item>
+        <el-menu-item v-if="session.isAdmin" index="/admin/oa-integration">
+          <el-icon><Key /></el-icon>
+          <span>OA 外部接入</span>
+        </el-menu-item>
       </el-menu>
     </el-aside>
 
@@ -85,7 +93,7 @@
 <script setup lang="ts">
 import { computed, nextTick, watchEffect } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Connection, DataLine, Expand, Fold, House, Operation, Present, Setting, SwitchButton, Timer, Wallet } from '@element-plus/icons-vue'
+import { Connection, DataLine, Expand, Fold, House, Key, Money, Operation, Present, Setting, SwitchButton, Timer, Wallet } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { useBrandingStore } from '@/stores/branding'
 import { useLayoutStore } from '@/stores/layout'

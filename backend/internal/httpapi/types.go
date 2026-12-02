@@ -167,9 +167,9 @@ func statusForError(err error) (int, string, string) {
 	case errors.Is(err, app.ErrUnauthorized):
 		return http.StatusUnauthorized, "unauthorized", ""
 	case errors.Is(err, app.ErrForbidden):
-		return http.StatusForbidden, "forbidden", ""
+		return http.StatusForbidden, "forbidden", app.StableReason(err)
 	case errors.Is(err, app.ErrNotFound):
-		return http.StatusNotFound, "not found", ""
+		return http.StatusNotFound, "not found", app.StableReason(err)
 	case errors.Is(err, app.ErrConflict):
 		return http.StatusConflict, "conflict", app.StableReason(err)
 	case errors.Is(err, app.ErrBadRequest):
@@ -177,14 +177,14 @@ func statusForError(err error) (int, string, string) {
 		if errors.As(err, &concurrencyConflict) {
 			return http.StatusBadRequest, "bad request", concurrencyConflict.Error()
 		}
-		return http.StatusBadRequest, err.Error(), ""
+		return http.StatusBadRequest, err.Error(), app.StableReason(err)
 	}
 	var apiErr *sub2api.APIError
 	if errors.As(err, &apiErr) {
 		return apiErr.Status, apiErr.Message, apiErr.Reason
 	}
 	if errors.Is(err, app.ErrUpstreamFailed) {
-		return http.StatusBadGateway, "upstream failed", ""
+		return http.StatusBadGateway, "upstream failed", app.StableReason(err)
 	}
 	if errors.Is(err, app.ErrUpstreamUnavailable) {
 		return http.StatusBadGateway, "upstream unavailable", app.StableReason(err)

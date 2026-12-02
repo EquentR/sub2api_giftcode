@@ -86,6 +86,40 @@ func NewRouter(cfg *config.RuntimeConfig, service *app.Service) *gin.Engine {
 			admin.GET("/subscription-reset-attempts", handlers.ListPendingSubscriptionResetAttempts)
 			admin.POST("/subscription-reset-attempts/:id/resolve", handlers.ResolveSubscriptionResetAttempt)
 			admin.GET("/subscription-reset-backfills", handlers.ListSubscriptionResetBackfillRuns)
+
+			admin.GET("/balance-mgmt/users", handlers.ListBalanceMgmtUsers)
+			admin.GET("/balance-mgmt/users/:userId/platform-quotas", handlers.GetUserPlatformQuotas)
+			admin.GET("/balance-mgmt/audit-logs", handlers.ListBalanceMgmtAuditLogs)
+			admin.POST("/balance-schedules/preview-next-runs", handlers.PreviewBalanceScheduleNextRuns)
+			admin.GET("/balance-schedules", handlers.ListBalanceScheduleRules)
+			admin.POST("/balance-schedules", handlers.CreateBalanceScheduleRule)
+			admin.PUT("/balance-schedules/:id", handlers.UpdateBalanceScheduleRule)
+			admin.DELETE("/balance-schedules/:id", handlers.DeleteBalanceScheduleRule)
+			admin.POST("/balance-schedules/:id/toggle", handlers.ToggleBalanceScheduleRule)
+			admin.POST("/balance-schedules/:id/run-now", handlers.RunBalanceScheduleRuleNow)
+			admin.POST("/balance-operations/run", handlers.RunAdhocBalanceOperation)
+			admin.GET("/balance-operations/runs", handlers.ListBalanceOperationRuns)
+			admin.GET("/balance-operations/runs/:id/details", handlers.ListBalanceOperationRunDetails)
+			admin.POST("/balance-operations/runs/:id/retry-failed", handlers.RetryFailedBalanceOperationRun)
+			admin.POST("/platform-quotas/batch-set", handlers.BatchSetPlatformQuotas)
+			admin.POST("/platform-quotas/batch-reset", handlers.BatchResetPlatformQuotas)
+			admin.GET("/platform-quotas/batches", handlers.ListPlatformQuotaBatches)
+			admin.GET("/platform-quotas/batches/:id/details", handlers.ListPlatformQuotaBatchDetails)
+			admin.GET("/oa-secrets", handlers.ListOASecrets)
+			admin.POST("/oa-secrets", handlers.CreateOASecret)
+			admin.PUT("/oa-secrets/:id", handlers.UpdateOASecret)
+			admin.DELETE("/oa-secrets/:id", handlers.DeleteOASecret)
+			admin.POST("/oa-secrets/:id/status", handlers.SetOASecretStatus)
+			admin.POST("/oa-secrets/:id/revoke", handlers.RevokeOASecret)
+			admin.GET("/oa-recharges", handlers.ListOABalanceRecharges)
+			admin.GET("/oa-call-logs", handlers.ListOAAPICallLogs)
+		}
+
+		oa := api.Group("/external/oa", oaSecretAuthAndAudit(service))
+		{
+			oa.GET("/balance/monthly-stats", handlers.ExternalOAGetMonthlyStats)
+			oa.POST("/balance/monthly-stats", handlers.ExternalOAGetMonthlyStats)
+			oa.POST("/balance/recharge", handlers.ExternalOABalanceRecharge)
 		}
 	}
 
@@ -180,6 +214,7 @@ func adminRequired() gin.HandlerFunc {
 			c.Abort()
 			return
 		}
+		c.Request = c.Request.WithContext(app.WithAuditClientIP(c.Request.Context(), c.ClientIP()))
 		c.Next()
 	}
 }

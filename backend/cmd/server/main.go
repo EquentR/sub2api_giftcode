@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"sub2api-giftcode/backend/internal/app"
 	"sub2api-giftcode/backend/internal/config"
@@ -64,6 +65,9 @@ func main() {
 	if err := service.RecoverStaleSubscriptionExtensionEvents(ctx); err != nil {
 		log.Fatalf("recover subscription extension events: %v", err)
 	}
+	if err := service.RecoverStaleBalanceOperations(ctx); err != nil {
+		log.Fatalf("recover balance operations: %v", err)
+	}
 	router := httpapi.NewRouter(cfg, service)
 
 	runCtx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -96,6 +100,11 @@ func main() {
 		defer close(auxSchedulerDone)
 		service.RunAuxSchedulerLoop(runCtx, time.Duration(cfg.AuxScheduler.IntervalSeconds)*time.Second)
 	}()
+	balanceSchedulerDone := make(chan struct{})
+	go func() {
+		defer close(balanceSchedulerDone)
+		service.RunBalanceScheduleLoop(runCtx)
+	}()
 
 	srv := &http.Server{
 		Addr:              cfg.App.ListenAddr,
@@ -118,6 +127,7 @@ func main() {
 	<-resetPeriodMonitorDone
 	<-bonusGrantMonitorDone
 	<-auxSchedulerDone
+	<-balanceSchedulerDone
 	if listenErr != nil && listenErr != http.ErrServerClosed {
 		log.Fatalf("server error: %v", listenErr)
 	}
