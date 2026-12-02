@@ -115,6 +115,11 @@ func main() {
 		defer close(platformQuotaDone)
 		service.RunPlatformQuotaLoop(runCtx)
 	}()
+	platformQuotaSchedulerDone := make(chan struct{})
+	go func() {
+		defer close(platformQuotaSchedulerDone)
+		service.RunPlatformQuotaScheduleLoop(runCtx)
+	}()
 
 	srv := &http.Server{
 		Addr:              cfg.App.ListenAddr,
@@ -140,6 +145,7 @@ func main() {
 	<-balanceSchedulerDone
 	<-balanceOperationDone
 	<-platformQuotaDone
+	<-platformQuotaSchedulerDone
 	if listenErr != nil && listenErr != http.ErrServerClosed {
 		log.Fatalf("server error: %v", listenErr)
 	}

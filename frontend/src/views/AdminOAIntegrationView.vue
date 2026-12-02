@@ -9,19 +9,27 @@
             <div class="muted">持有有效 app_secret 的外部 OA/审批系统可通过接口查询用户本月成功次数并下发余额充值。密钥仅在创建时展示一次明文。</div>
           </div>
           <div class="toolbar-actions">
+            <el-button :icon="Document" type="info" plain @click="openStandaloneDocs">完整接入文档（独立页）</el-button>
             <el-button :icon="Refresh" :loading="loadingSecrets" @click="loadSecrets">刷新</el-button>
             <el-button type="primary" :icon="Plus" @click="openCreateSecretDialog">创建 app_secret</el-button>
           </div>
         </div>
 
         <el-collapse style="margin-bottom: 16px">
-          <el-collapse-item title="查看 OA 接入接口说明与 curl 示例" name="docs">
+          <el-collapse-item title="快速接入摘要与示例（完整入参、响应结构与状态码解析请见独立文档页）" name="docs">
             <div class="doc-block">
-              <p><strong>鉴权方式：</strong>在请求头传入 <code>X-App-Secret: sk_oa_xxx</code>（或 <code>Authorization: Bearer sk_oa_xxx</code>）。</p>
-              <p><strong>接口 1 · 查询用户本自然月 OA 成功申请次数：</strong></p>
+              <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 10px">
+                <span><strong>鉴权方式：</strong>请求头传入 <code>X-App-Secret: sk_oa_xxx</code>（或 <code>Authorization: Bearer sk_oa_xxx</code>）。</span>
+                <div style="display: flex; gap: 8px; flex-wrap: wrap">
+                  <el-button size="small" :icon="DocumentCopy" @click="copyFullMarkdownDocs">复制完整 Markdown 文档</el-button>
+                  <el-button size="small" type="primary" plain :icon="Document" @click="openStandaloneDocs">进入完整独立文档页</el-button>
+                </div>
+              </div>
+              <p><strong>接口 1 · 查询用户本自然月 OA 成功次数/金额与实时余额：</strong></p>
               <pre class="code-pre">curl -G "{{ originURL }}/api/external/oa/balance/monthly-stats" \
   -H "X-App-Secret: &lt;YOUR_APP_SECRET&gt;" \
   --data-urlencode "email=user@example.com"</pre>
+              <p class="muted" style="margin: 6px 0 12px">返回 <code>data</code>：包含 <code>user_exists</code>、<code>user_status</code>、<code>current_balance</code>、<code>monthly_success_count</code>（成功笔数）与 <code>monthly_success_amount</code>（累计成功金额）。</p>
               <p><strong>接口 2 · OA 审批通过后执行余额充值（可选重置全部平台限额）：</strong></p>
               <pre class="code-pre">curl -X POST "{{ originURL }}/api/external/oa/balance/recharge" \
   -H "Content-Type: application/json" \
@@ -33,6 +41,7 @@
     "reset_platform_quotas": true,
     "note": "OA 流程审批通过"
   }'</pre>
+              <p class="muted" style="margin: 6px 0 0">返回 <code>data</code>：包含 <code>idempotent_replay</code>、<code>status</code>（<code>succeeded</code>/<code>partial_success</code>/<code>failed</code>）、<code>upstream_code</code>、<code>balance_status</code>、<code>quota_reset_status</code>、<code>quota_reset_results[]</code> 与更新后的月度次数/金额。</p>
             </div>
           </el-collapse-item>
         </el-collapse>
@@ -250,7 +259,8 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { Delete, Edit, Plus, Refresh, Search } from '@element-plus/icons-vue'
+import { useRouter } from 'vue-router'
+import { Delete, Document, DocumentCopy, Edit, Plus, Refresh, Search } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import AppLayout from '@/components/AppLayout.vue'
 import StatusTag from '@/components/StatusTag.vue'
@@ -270,9 +280,22 @@ import {
 } from '@/api/balanceMgmt'
 import { formatDateTime, platformDisplayName } from '@/utils/balanceMgmt'
 import { copyText } from '@/utils/clipboard'
+import { buildOAMarkdownDoc } from '@/utils/oaDocs'
 
+const router = useRouter()
 const activeTab = ref('secrets')
 const originURL = computed(() => (typeof window !== 'undefined' ? window.location.origin : 'https://your-host'))
+
+function openStandaloneDocs() {
+  void router.push('/admin/oa-integration/docs')
+}
+
+async function copyFullMarkdownDocs() {
+  const ok = await copyText(buildOAMarkdownDoc(originURL.value))
+  if (ok) {
+    ElMessage.success('完整 Markdown 接口文档已复制到剪贴板')
+  }
+}
 
 const secrets = ref<OAAppSecret[]>([])
 const loadingSecrets = ref(false)

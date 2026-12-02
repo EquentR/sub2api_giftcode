@@ -15,6 +15,17 @@ import {
   isAsyncActiveStatus,
   PLATFORM_LABELS,
 } from '../src/utils/balanceMgmt.ts'
+import {
+  buildOAExamples,
+  buildOAMarkdownDoc,
+  OA_ALLOWED_PLATFORMS,
+  OA_ENVELOPE_FIELDS,
+  OA_MONTHLY_STATS_PARAMS,
+  OA_MONTHLY_STATS_RESPONSE_FIELDS,
+  OA_RECHARGE_PARAMS,
+  OA_RECHARGE_RESPONSE_FIELDS,
+  OA_STATUS_ERROR_MATRIX,
+} from '../src/utils/oaDocs.ts'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const readSource = (path: string) => readFileSync(resolve(__dirname, path), 'utf8')
@@ -111,10 +122,16 @@ test('balance management and OA integration routes and views wire expected contr
   const routerSource = readSource('../src/router/index.ts')
   assert.match(routerSource, /\/admin\/balance-management/)
   assert.match(routerSource, /\/admin\/oa-integration/)
+  assert.match(routerSource, /\/admin\/oa-integration\/docs/)
 
   const layoutSource = readSource('../src/components/AppLayout.vue')
   assert.match(layoutSource, /index="\/admin\/balance-management"/)
   assert.match(layoutSource, /index="\/admin\/oa-integration"/)
+  assert.match(layoutSource, /activeMenuPath/)
+  assert.match(layoutSource, /class="app-workspace"/)
+  assert.match(layoutSource, /class="page app-main"/)
+  assert.match(layoutSource, /\.app-sidebar[\s\S]*?overflow-y:\s*auto/)
+  assert.match(layoutSource, /\.app-main[\s\S]*?overflow:\s*auto/)
 
   const pickerSource = readSource('../src/components/ScheduleConfigPicker.vue')
   assert.match(pickerSource, /detectBrowserTimezone/)
@@ -123,6 +140,13 @@ test('balance management and OA integration routes and views wire expected contr
   assert.match(pickerSource, /previewSeq/)
   assert.match(pickerSource, /function emitCurrent\(\)[\s\S]*?cron_expr:\s*local\.cron_expr \?\? ''/)
 
+  const progressCardSource = readSource('../src/components/AsyncBatchProgressCard.vue')
+  assert.match(progressCardSource, /computeBatchProgressPercent/)
+  assert.match(progressCardSource, /getProcessedUserCount/)
+  assert.match(progressCardSource, /emit\('details'\)/)
+  assert.match(progressCardSource, /emit\('dismiss'\)/)
+  assert.match(progressCardSource, /v-if="!isActive && dismissible"/)
+
   const balViewSource = readSource('../src/views/AdminBalanceManagementView.vue')
   assert.match(balViewSource, /auditFilter\.action/)
   assert.match(balViewSource, /auditFilter\.timeRange/)
@@ -130,6 +154,11 @@ test('balance management and OA integration routes and views wire expected contr
   assert.match(balViewSource, /notifyBatchOutcome/)
   assert.match(balViewSource, /trackedBalanceRun/)
   assert.match(balViewSource, /trackedQuotaBatch/)
+  assert.match(balViewSource, /cardQuotaSetBatch/)
+  assert.match(balViewSource, /cardQuotaResetBatch/)
+  assert.match(balViewSource, /syncCardQuotaBatch/)
+  assert.match(balViewSource, /syncTrackedQuotaCardsFromItems/)
+  assert.match(balViewSource, /AsyncBatchProgressCard/)
   assert.match(balViewSource, /balance_operation_in_progress/)
   assert.match(balViewSource, /platform_quota_batch_in_progress/)
   assert.match(balViewSource, /discoverActiveBalanceRun/)
@@ -137,13 +166,35 @@ test('balance management and OA integration routes and views wire expected contr
   assert.match(balViewSource, /runsListReqSeq/)
   assert.match(balViewSource, /runDetailsReqSeq/)
   assert.match(balViewSource, /resettingUserId/)
+  assert.match(balViewSource, /resettingPlatformKey/)
   assert.match(balViewSource, /sync:\s*true/)
   assert.match(balViewSource, /onBeforeUnmount/)
+  assert.match(balViewSource, /usersPage\.items/)
+  assert.match(balViewSource, /usersListReqSeq/)
+  assert.match(balViewSource, /onUsersPageSizeChange/)
+  assert.match(balViewSource, /quotaMaintenanceForm/)
+  assert.match(balViewSource, /saveQuotaMaintenanceRule/)
+  assert.match(balViewSource, /triggerQuotaMaintenanceNow/)
+  assert.match(balViewSource, /loadQuotaScheduleRule/)
+
+  const statusTagSource = readSource('../src/components/StatusTag.vue')
+  assert.match(statusTagSource, /skipped_all/)
+
+  const pickerUserSource = readSource('../src/components/TargetUserPicker.vue')
+  assert.match(pickerUserSource, /remoteSearchUsers/)
+  assert.match(pickerUserSource, /hydrateMissingIDs/)
+  assert.match(pickerUserSource, /seedUsers/)
+  assert.match(pickerUserSource, /totalUsers/)
 
   const apiSource = readSource('../src/api/balanceMgmt.ts')
   assert.match(apiSource, /getBalanceOperationRun/)
   assert.match(apiSource, /getPlatformQuotaBatch/)
   assert.match(apiSource, /client_request_id\?:\s*string/)
+  assert.match(apiSource, /UpstreamBalanceUsersPage/)
+  assert.match(apiSource, /ids\?:\s*number\[\]/)
+  assert.match(apiSource, /getPlatformQuotaScheduleRule/)
+  assert.match(apiSource, /savePlatformQuotaScheduleRule/)
+  assert.match(apiSource, /runPlatformQuotaScheduleRuleNow/)
 
   const oaViewSource = readSource('../src/views/AdminOAIntegrationView.vue')
   assert.match(oaViewSource, /\/api\/external\/oa\/balance\/monthly-stats/)
@@ -151,6 +202,19 @@ test('balance management and OA integration routes and views wire expected contr
   assert.match(oaViewSource, /balance_status/)
   assert.match(oaViewSource, /quota_reset_detail_json/)
   assert.match(oaViewSource, /@closed="createdPlainSecret = ''"/)
+  assert.match(oaViewSource, /openStandaloneDocs/)
+  assert.match(oaViewSource, /copyFullMarkdownDocs/)
+  assert.match(oaViewSource, /\/admin\/oa-integration\/docs/)
+
+  const oaDocsViewSource = readSource('../src/views/AdminOAIntegrationDocsView.vue')
+  assert.match(oaDocsViewSource, /OA_MONTHLY_STATS_PARAMS/)
+  assert.match(oaDocsViewSource, /OA_MONTHLY_STATS_RESPONSE_FIELDS/)
+  assert.match(oaDocsViewSource, /OA_RECHARGE_PARAMS/)
+  assert.match(oaDocsViewSource, /OA_RECHARGE_RESPONSE_FIELDS/)
+  assert.match(oaDocsViewSource, /buildOAExamples/)
+  assert.match(oaDocsViewSource, /buildOAMarkdownDoc/)
+  assert.match(oaDocsViewSource, /\.docs-toc[\s\S]*?position:\s*sticky/)
+  assert.match(oaDocsViewSource, /\.doc-section[\s\S]*?scroll-margin-top:\s*16px/)
 })
 
 test('async progress helpers track active states and percentages safely', () => {
@@ -167,4 +231,63 @@ test('async progress helpers track active states and percentages safely', () => 
   const id2 = generateClientRequestID('adhoc')
   assert.match(id1, /^adhoc-/)
   assert.notEqual(id1, id2)
+})
+
+test('oaDocs exports accurate schemas, examples, and markdown export', () => {
+  assert.equal(OA_ALLOWED_PLATFORMS.length, 13)
+  assert.ok(OA_ALLOWED_PLATFORMS.includes('openai'))
+  assert.ok(OA_ALLOWED_PLATFORMS.includes('antigravity'))
+  assert.ok(OA_ALLOWED_PLATFORMS.includes('opencode_go'))
+  assert.ok(OA_ALLOWED_PLATFORMS.includes('cline'))
+
+  assert.deepEqual(
+    OA_ENVELOPE_FIELDS.map((item) => item.field),
+    ['code', 'message', 'reason', 'data'],
+  )
+  assert.ok(OA_MONTHLY_STATS_PARAMS.some((item) => item.name === 'email' && item.required))
+  assert.ok(OA_MONTHLY_STATS_PARAMS.some((item) => item.name === 'timezone' && !item.required))
+
+  const statsFields = OA_MONTHLY_STATS_RESPONSE_FIELDS.map((item) => item.field)
+  for (const requiredField of [
+    'data.email',
+    'data.user_exists',
+    'data.current_balance',
+    'data.monthly_success_count',
+    'data.monthly_success_amount',
+  ]) {
+    assert.ok(statsFields.includes(requiredField), `missing ${requiredField}`)
+  }
+
+  const rechargeParamNames = OA_RECHARGE_PARAMS.map((item) => item.name)
+  for (const requiredParam of ['order_no', 'email', 'amount', 'reset_platform_quotas', 'reset_platforms', 'note']) {
+    assert.ok(rechargeParamNames.includes(requiredParam), `missing ${requiredParam}`)
+  }
+
+  const rechargeFields = OA_RECHARGE_RESPONSE_FIELDS.map((item) => item.field)
+  for (const requiredField of [
+    'data.balance_status',
+    'data.quota_reset_status',
+    'data.quota_reset_results',
+    'data.upstream_code',
+    'data.monthly_success_count',
+    'data.monthly_success_amount',
+  ]) {
+    assert.ok(rechargeFields.includes(requiredField), `missing ${requiredField}`)
+  }
+
+  const httpStatuses = new Set(OA_STATUS_ERROR_MATRIX.map((row) => row.httpStatus))
+  for (const status of [200, 400, 401, 403, 404, 409, 413, 502]) {
+    assert.ok(httpStatuses.has(status), `missing HTTP status ${status}`)
+  }
+
+  const examples = buildOAExamples('https://gift.example.com/')
+  assert.match(examples.statsCurlGet, /https:\/\/gift\.example\.com\/api\/external\/oa\/balance\/monthly-stats/)
+  assert.match(examples.rechargePartialJson, /partial_success_quota_reset_failed/)
+  assert.match(examples.rechargeConflictJson, /order_no_parameter_mismatch/)
+
+  const markdown = buildOAMarkdownDoc('https://gift.example.com/')
+  assert.match(markdown, /https:\/\/gift\.example\.com\/api\/external\/oa\/balance\/monthly-stats/)
+  assert.match(markdown, /data\.monthly_success_amount/)
+  assert.match(markdown, /data\.quota_reset_results/)
+  assert.match(markdown, /partial_success_quota_reset_failed/)
 })

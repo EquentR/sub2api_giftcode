@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -69,32 +70,127 @@ type UpstreamBalanceUserItem struct {
 	Balance  float64 `json:"balance"`
 }
 
-func (s *Service) ListUpstreamUsersForBalanceMgmt(ctx context.Context, operator *SessionUser) ([]UpstreamBalanceUserItem, error) {
+type UpstreamBalanceUsersFilter struct {
+	Page     int
+	PageSize int
+	Search   string
+	IDs      []int64
+}
+
+type UpstreamBalanceUsersPage struct {
+	Items            []UpstreamBalanceUserItem `json:"items"`
+	Total            int64                     `json:"total"`
+	Page             int                       `json:"page"`
+	PageSize         int                       `json:"page_size"`
+	Pages            int                       `json:"pages"`
+	AllowedPlatforms []string                  `json:"allowed_platforms"`
+}
+
+func toUpstreamBalanceUserItem(u sub2api.User) UpstreamBalanceUserItem {
+	return UpstreamBalanceUserItem{
+		ID:       u.ID,
+		Email:    strings.TrimSpace(u.Email),
+		Username: strings.TrimSpace(u.Username),
+		Role:     strings.TrimSpace(u.Role),
+		Status:   strings.TrimSpace(u.Status),
+		Balance:  u.Balance,
+	}
+}
+
+func isUpstreamNotFoundError(err error) bool {
+	var apiErr *sub2api.APIError
+	return errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound
+}
+
+func (s *Service) ListUpstreamUsersForBalanceMgmt(ctx context.Context, operator *SessionUser, filter UpstreamBalanceUsersFilter) (*UpstreamBalanceUsersPage, error) {
 	if err := s.requireUpstreamClient(); err != nil {
 		return nil, err
 	}
 	if operator == nil || !operator.IsAdmin {
 		return nil, ErrForbidden
 	}
-	users, err := s.upstream.ListUsersAll(ctx)
+
+	if len(filter.IDs) > 0 {
+		if len(filter.IDs) > 50 {
+			return nil, withStableReason(ErrBadRequest, "too many user ids requested")
+		}
+		out := make([]UpstreamBalanceUserItem, 0, len(filter.IDs))
+		seen := make(map[int64]struct{}, len(filter.IDs))
+		for _, id := range filter.IDs {
+			if id <= 0 {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			u, err := s.upstream.GetUser(ctx, id)
+			if err != nil {
+				if isUpstreamNotFoundError(err) {
+					continue
+				}
+				return nil, ErrUpstreamFailed
+			}
+			if u == nil || u.ID <= 0 || u.DeletedAt != nil {
+				continue
+			}
+			out = append(out, toUpstreamBalanceUserItem(*u))
+		}
+		pageSize := len(out)
+		if pageSize == 0 {
+			pageSize = 10
+		}
+		pages := 0
+		if len(out) > 0 {
+			pages = 1
+		}
+		return &UpstreamBalanceUsersPage{
+			Items:            out,
+			Total:            int64(len(out)),
+			Page:             1,
+			PageSize:         pageSize,
+			Pages:            pages,
+			AllowedPlatforms: append([]string(nil), sub2api.AllowedQuotaPlatforms...),
+		}, nil
+	}
+
+	page, pageSize := normalizePagination(filter.Page, filter.PageSize, 10, 100)
+	search := strings.TrimSpace(filter.Search)
+	upPage, err := s.upstream.ListUsersPage(ctx, page, pageSize, search)
 	if err != nil {
 		return nil, ErrUpstreamFailed
 	}
-	out := make([]UpstreamBalanceUserItem, 0, len(users))
-	for _, u := range users {
+
+	out := make([]UpstreamBalanceUserItem, 0, len(upPage.Items))
+	for _, u := range upPage.Items {
 		if u.DeletedAt != nil {
 			continue
 		}
-		out = append(out, UpstreamBalanceUserItem{
-			ID:       u.ID,
-			Email:    strings.TrimSpace(u.Email),
-			Username: strings.TrimSpace(u.Username),
-			Role:     strings.TrimSpace(u.Role),
-			Status:   strings.TrimSpace(u.Status),
-			Balance:  u.Balance,
-		})
+		out = append(out, toUpstreamBalanceUserItem(u))
 	}
-	return out, nil
+	total := upPage.Total
+
+	if len(out) == 0 && page == 1 && search != "" {
+		if parsedID, parseErr := strconv.ParseInt(search, 10, 64); parseErr == nil && parsedID > 0 {
+			u, getErr := s.upstream.GetUser(ctx, parsedID)
+			if getErr != nil && !isUpstreamNotFoundError(getErr) {
+				return nil, ErrUpstreamFailed
+			}
+			if getErr == nil && u != nil && u.ID > 0 && u.DeletedAt == nil {
+				out = append(out, toUpstreamBalanceUserItem(*u))
+				total = 1
+			}
+		}
+	}
+
+	return &UpstreamBalanceUsersPage{
+		Items:            out,
+		Total:            total,
+		Page:             page,
+		PageSize:         pageSize,
+		Pages:            calcTotalPages(total, pageSize),
+		AllowedPlatforms: append([]string(nil), sub2api.AllowedQuotaPlatforms...),
+	}, nil
 }
 
 const balanceOperationRunSelectCols = `id, run_key, client_request_id, retry_client_request_id, request_digest, client_ip, rule_id, rule_name_snapshot, trigger_type, pending_action, mode, amount, note,
@@ -1540,6 +1636,17 @@ UPDATE balance_operation_runs
 SET status = ?, pending_action = ?, error_message = CASE WHEN error_message = '' THEN 'interrupted by server restart' ELSE error_message END, completed_at = ?
 WHERE status = ?
 `, models.BalanceRunStatusFailed, models.BalanceRunPendingActionExecute, now, models.BalanceRunStatusRunning); err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+UPDATE platform_quota_schedule_rules
+SET last_run_at = ?, last_run_status = ?, last_run_summary = ?, updated_at = ?
+WHERE EXISTS (
+  SELECT 1 FROM platform_quota_batches
+  WHERE trigger_type = ? AND status = ?
+)
+`, now, models.BalanceRunStatusFailed, "interrupted by server restart", now, models.QuotaBatchTriggerScheduled, models.BalanceRunStatusRunning); err != nil {
 		return err
 	}
 

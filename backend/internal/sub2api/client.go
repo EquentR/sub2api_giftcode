@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -362,6 +363,61 @@ func (c *Client) ListGroupsAll(ctx context.Context) ([]Group, error) {
 		return nil, err
 	}
 	return out, nil
+}
+
+type UsersPage struct {
+	Items    []User `json:"items"`
+	Total    int64  `json:"total"`
+	Page     int    `json:"page"`
+	PageSize int    `json:"page_size"`
+	Pages    int    `json:"pages"`
+}
+
+func (c *Client) ListUsersPage(ctx context.Context, page, pageSize int, search string) (*UsersPage, error) {
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	params := url.Values{}
+	params.Set("page", strconv.Itoa(page))
+	params.Set("page_size", strconv.Itoa(pageSize))
+	params.Set("include_subscriptions", "false")
+	if trimmed := strings.TrimSpace(search); trimmed != "" {
+		params.Set("search", trimmed)
+	}
+	var pageData paginatedEnvelope[User]
+	path := "/api/v1/admin/users?" + params.Encode()
+	if err := c.getJSONWithHeaders(ctx, path, map[string]string{"x-api-key": c.AdminAPIKey}, &pageData); err != nil {
+		return nil, err
+	}
+	items := make([]User, 0, len(pageData.Items))
+	for _, item := range pageData.Items {
+		if item.DeletedAt != nil {
+			continue
+		}
+		items = append(items, item)
+	}
+	respPage := pageData.Page
+	if respPage <= 0 {
+		respPage = page
+	}
+	respSize := pageData.PageSize
+	if respSize <= 0 {
+		respSize = pageSize
+	}
+	pages := pageData.Pages
+	if pages <= 0 && pageData.Total > 0 && respSize > 0 {
+		pages = int((pageData.Total + int64(respSize) - 1) / int64(respSize))
+	}
+	return &UsersPage{
+		Items:    items,
+		Total:    pageData.Total,
+		Page:     respPage,
+		PageSize: respSize,
+		Pages:    pages,
+	}, nil
 }
 
 func (c *Client) ListUsersAll(ctx context.Context) ([]User, error) {

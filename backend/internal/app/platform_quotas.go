@@ -16,25 +16,18 @@ import (
 	"sub2api-giftcode/backend/internal/sub2api"
 )
 
-const platformQuotaBatchSelectCols = `id, batch_key, client_request_id, request_digest, client_ip, action_type, request_json, operator_upstream_user_id, operator_email,
+const platformQuotaBatchSelectCols = `id, batch_key, client_request_id, request_digest, client_ip, trigger_type, fill_missing, action_type, request_json, operator_upstream_user_id, operator_email,
        status, total_users, matched_users, succeeded_users, failed_users, skipped_users,
        error_message, created_at, completed_at`
 
-type PlatformLimitDimension struct {
-	Op    string   `json:"op"`
-	Value *float64 `json:"value,omitempty"`
-}
+type PlatformLimitDimension = models.PlatformLimitDimension
 
-type PlatformQuotaPatch struct {
-	Platform string                 `json:"platform"`
-	Daily    PlatformLimitDimension `json:"daily"`
-	Weekly   PlatformLimitDimension `json:"weekly"`
-	Monthly  PlatformLimitDimension `json:"monthly"`
-}
+type PlatformQuotaPatch = models.PlatformQuotaPatch
 
 type BatchSetPlatformQuotasInput struct {
 	ClientRequestID string               `json:"client_request_id,omitempty"`
 	Sync            bool                 `json:"sync,omitempty"`
+	FillMissing     bool                 `json:"fill_missing,omitempty"`
 	Patches         []PlatformQuotaPatch `json:"patches"`
 	TargetScope     string               `json:"target_scope"`
 	ExcludeAdmin    bool                 `json:"exclude_admin"`
@@ -55,16 +48,18 @@ type BatchResetPlatformQuotasInput struct {
 }
 
 type storedQuotaBatchRequest struct {
-	Patches   []PlatformQuotaPatch `json:"patches,omitempty"`
-	Platforms []string             `json:"platforms,omitempty"`
-	Target    TargetUserConfig     `json:"target"`
+	Patches     []PlatformQuotaPatch `json:"patches,omitempty"`
+	Platforms   []string             `json:"platforms,omitempty"`
+	FillMissing bool                 `json:"fill_missing,omitempty"`
+	Target      TargetUserConfig     `json:"target"`
 }
 
 type PlatformQuotaBatchesFilter struct {
-	ActionType string
-	Status     string
-	Page       int
-	PageSize   int
+	ActionType  string
+	TriggerType string
+	Status      string
+	Page        int
+	PageSize    int
 }
 
 type PlatformQuotaBatchesPage struct {
@@ -163,7 +158,10 @@ func (s *Service) getPlatformQuotaBatchByClientRequestIDTx(ctx context.Context, 
 	return &item, nil
 }
 
-func (s *Service) enqueuePlatformQuotaBatch(ctx context.Context, operator *SessionUser, actionType, clientRequestID, requestDigest, reqJSON string, runInline bool) (*models.PlatformQuotaBatch, bool, error) {
+func (s *Service) enqueuePlatformQuotaBatch(ctx context.Context, operator *SessionUser, actionType, triggerType string, fillMissing bool, clientRequestID, requestDigest, reqJSON string, runInline bool) (*models.PlatformQuotaBatch, bool, error) {
+	if triggerType == "" {
+		triggerType = models.QuotaBatchTriggerManual
+	}
 	batch, replayed, err := func() (*models.PlatformQuotaBatch, bool, error) {
 		s.quotaEnqueueMu.Lock()
 		defer s.quotaEnqueueMu.Unlock()
@@ -212,9 +210,9 @@ WHERE status IN (?, ?)
 
 		res, err := tx.ExecContext(ctx, `
 INSERT INTO platform_quota_batches (
-  batch_key, client_request_id, request_digest, client_ip, action_type, request_json, operator_upstream_user_id, operator_email, status, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-`, batchKey, clientRequestID, requestDigest, clientIP, actionType, reqJSON, operator.User.ID, actorEmailOrUsername(operator), initialStatus, formatTime(now))
+  batch_key, client_request_id, request_digest, client_ip, trigger_type, fill_missing, action_type, request_json, operator_upstream_user_id, operator_email, status, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`, batchKey, clientRequestID, requestDigest, clientIP, triggerType, boolToInt(fillMissing), actionType, reqJSON, operator.User.ID, actorEmailOrUsername(operator), initialStatus, formatTime(now))
 		if err != nil {
 			return nil, false, err
 		}
@@ -260,7 +258,13 @@ func (s *Service) RunBatchSetPlatformQuotas(ctx context.Context, operator *Sessi
 }
 
 func (s *Service) submitOrRunBatchSetPlatformQuotas(ctx context.Context, operator *SessionUser, input BatchSetPlatformQuotasInput, forceInline bool) (*models.PlatformQuotaBatch, error) {
-	patches, err := normalizeAndValidateQuotaPatches(input.Patches)
+	var patches []PlatformQuotaPatch
+	var err error
+	if input.FillMissing {
+		patches, err = normalizeAndValidateQuotaBackfillPatches(input.Patches, true)
+	} else {
+		patches, err = normalizeAndValidateQuotaPatches(input.Patches)
+	}
 	if err != nil {
 		// Auth/db checks first to keep status semantics consistent.
 		if preErr := s.validateQuotaOperatorAndDB(operator); preErr != nil {
@@ -275,7 +279,7 @@ func (s *Service) submitOrRunBatchSetPlatformQuotas(ctx context.Context, operato
 		SelectedUserIDs: input.SelectedUserIDs,
 		ExcludedUserIDs: input.ExcludedUserIDs,
 	}
-	return s.submitOrRunPlatformQuotaBatch(ctx, operator, models.QuotaActionSetLimits, input.ClientRequestID, input.Sync, forceInline, targetCfg, storedQuotaBatchRequest{Patches: patches})
+	return s.submitOrRunPlatformQuotaBatch(ctx, operator, models.QuotaActionSetLimits, input.ClientRequestID, input.Sync, input.FillMissing, forceInline, targetCfg, storedQuotaBatchRequest{Patches: patches, FillMissing: input.FillMissing})
 }
 
 func (s *Service) SubmitBatchResetPlatformQuotas(ctx context.Context, operator *SessionUser, input BatchResetPlatformQuotasInput) (*models.PlatformQuotaBatch, error) {
@@ -301,7 +305,7 @@ func (s *Service) submitOrRunBatchResetPlatformQuotas(ctx context.Context, opera
 		SelectedUserIDs: input.SelectedUserIDs,
 		ExcludedUserIDs: input.ExcludedUserIDs,
 	}
-	return s.submitOrRunPlatformQuotaBatch(ctx, operator, models.QuotaActionResetWindows, input.ClientRequestID, input.Sync, forceInline, targetCfg, storedQuotaBatchRequest{Platforms: platforms})
+	return s.submitOrRunPlatformQuotaBatch(ctx, operator, models.QuotaActionResetWindows, input.ClientRequestID, input.Sync, false, forceInline, targetCfg, storedQuotaBatchRequest{Platforms: platforms})
 }
 
 func (s *Service) validateQuotaOperatorAndDB(operator *SessionUser) error {
@@ -323,6 +327,7 @@ func (s *Service) submitOrRunPlatformQuotaBatch(
 	actionType string,
 	rawClientRequestID string,
 	syncFlag bool,
+	fillMissing bool,
 	forceInline bool,
 	rawTarget TargetUserConfig,
 	payload storedQuotaBatchRequest,
@@ -345,14 +350,16 @@ func (s *Service) submitOrRunPlatformQuotaBatch(
 	}
 
 	payload.Target = targetCfg
+	payload.FillMissing = fillMissing
 	reqJSON := marshalJSON(payload)
 	digest := hashToken(marshalJSON(map[string]any{
-		"action_type": actionType,
-		"sync":        syncFlag,
-		"request":     payload,
+		"action_type":  actionType,
+		"sync":         syncFlag,
+		"fill_missing": fillMissing,
+		"request":      payload,
 	}))
 	runInline := forceInline || syncFlag
-	batch, replayed, err := s.enqueuePlatformQuotaBatch(ctx, operator, actionType, clientReqID, digest, reqJSON, runInline)
+	batch, replayed, err := s.enqueuePlatformQuotaBatch(ctx, operator, actionType, models.QuotaBatchTriggerManual, fillMissing, clientReqID, digest, reqJSON, runInline)
 	if err != nil || replayed || !runInline {
 		return batch, err
 	}
@@ -450,6 +457,7 @@ WHERE id = ?
 		return s.finalizeFailedPlatformQuotaBatch(persistCtx, batch, err)
 	}
 
+	fillMissing := batch.FillMissing || req.FillMissing
 	var succeeded, failed, skipped int
 	for _, user := range matched {
 		if ctx.Err() != nil {
@@ -458,7 +466,7 @@ WHERE id = ?
 		var detail models.PlatformQuotaBatchDetail
 		switch batch.ActionType {
 		case models.QuotaActionSetLimits:
-			detail = s.applyPlatformQuotaPatchesForUser(ctx, batch.BatchKey, user, req.Patches)
+			detail = s.applyPlatformQuotaPatchesForUser(ctx, batch.BatchKey, user, req.Patches, fillMissing)
 		case models.QuotaActionResetWindows:
 			detail = s.resetPlatformQuotasForBatchUser(ctx, batch.BatchKey, user, req.Platforms)
 		default:
@@ -506,6 +514,44 @@ WHERE id = ?
 		}
 	}
 	completedAt := s.now()
+
+	var summary string
+	if batch.ActionType == models.QuotaActionSetLimits {
+		platforms := make([]string, 0, len(req.Patches))
+		for _, p := range req.Patches {
+			platforms = append(platforms, p.Platform)
+		}
+		switch {
+		case fillMissing && batch.TriggerType == models.QuotaBatchTriggerScheduled:
+			summary = fmt.Sprintf("定时补全限额（%s）：匹配%d人，补全%d，跳过%d，失败%d", strings.Join(platforms, ","), matchedUsers, succeeded, skipped, failed)
+		case fillMissing:
+			summary = fmt.Sprintf("补全平台限额（%s）：匹配%d人，补全%d，跳过%d，失败%d", strings.Join(platforms, ","), matchedUsers, succeeded, skipped, failed)
+		default:
+			summary = fmt.Sprintf("批量设置平台限额（%s）：匹配%d人，成功%d，失败%d", strings.Join(platforms, ","), matchedUsers, succeeded, failed)
+		}
+	} else {
+		scopeLabel := "全部已配置平台"
+		if len(req.Platforms) > 0 {
+			scopeLabel = strings.Join(req.Platforms, ",")
+		}
+		summary = fmt.Sprintf("批量重置平台限额（%s）：匹配%d人，成功%d，跳过%d，失败%d", scopeLabel, matchedUsers, succeeded, skipped, failed)
+	}
+
+	if batch.ActionType == models.QuotaActionSetLimits && batch.TriggerType == models.QuotaBatchTriggerScheduled && fillMissing && succeeded == 0 && failed == 0 {
+		tx, err := s.db().BeginTx(persistCtx, nil)
+		if err != nil {
+			return s.finalizeFailedPlatformQuotaBatch(persistCtx, batch, err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.ExecContext(persistCtx, `DELETE FROM platform_quota_batches WHERE id = ?`, batch.ID); err != nil {
+			return s.finalizeFailedPlatformQuotaBatch(persistCtx, batch, err)
+		}
+		if err := s.updatePlatformQuotaScheduleLastRunTx(persistCtx, tx, completedAt, models.QuotaScheduleStatusSkippedAll, summary); err != nil {
+			return s.finalizeFailedPlatformQuotaBatch(persistCtx, batch, err)
+		}
+		return tx.Commit()
+	}
+
 	if _, err := s.db().ExecContext(persistCtx, `
 UPDATE platform_quota_batches
 SET total_users = ?, matched_users = ?, succeeded_users = ?, failed_users = ?, skipped_users = ?, status = ?, completed_at = ?
@@ -514,39 +560,35 @@ WHERE id = ?
 		return s.finalizeFailedPlatformQuotaBatch(persistCtx, batch, err)
 	}
 
+	if batch.TriggerType == models.QuotaBatchTriggerScheduled {
+		_ = s.updatePlatformQuotaScheduleLastRunTx(persistCtx, s.db(), completedAt, status, summary)
+	}
+
 	finalBatch, err := s.GetPlatformQuotaBatch(persistCtx, batch.ID)
 	if err != nil {
 		return err
 	}
 
-	var summary string
-	if batch.ActionType == models.QuotaActionSetLimits {
-		platforms := make([]string, 0, len(req.Patches))
-		for _, p := range req.Patches {
-			platforms = append(platforms, p.Platform)
-		}
-		summary = fmt.Sprintf("批量设置平台限额（%s）：匹配%d人，成功%d，失败%d", strings.Join(platforms, ","), finalBatch.MatchedUsers, finalBatch.SucceededUsers, finalBatch.FailedUsers)
-	} else {
-		scopeLabel := "全部已配置平台"
-		if len(req.Platforms) > 0 {
-			scopeLabel = strings.Join(req.Platforms, ",")
-		}
-		summary = fmt.Sprintf("批量重置平台限额（%s）：匹配%d人，成功%d，跳过%d，失败%d", scopeLabel, finalBatch.MatchedUsers, finalBatch.SucceededUsers, finalBatch.SkippedUsers, finalBatch.FailedUsers)
+	actorType := models.AuditActorAdmin
+	actorLabel := finalBatch.OperatorEmail
+	if batch.TriggerType == models.QuotaBatchTriggerScheduled {
+		actorType = models.AuditActorScheduler
+		actorLabel = "scheduler"
 	}
 
 	s.recordAuditBestEffort(persistCtx, BalanceMgmtAuditInput{
 		Category:     models.AuditCategoryPlatformQuota,
 		Action:       batch.ActionType,
-		ActorType:    models.AuditActorAdmin,
+		ActorType:    actorType,
 		ActorID:      finalBatch.OperatorUpstreamUserID,
-		ActorLabel:   finalBatch.OperatorEmail,
+		ActorLabel:   actorLabel,
 		TargetType:   "platform_quota_batch",
 		TargetID:     strconv.FormatInt(finalBatch.ID, 10),
 		TargetLabel:  finalBatch.BatchKey,
 		Summary:      summary,
 		AfterJSON:    batch.RequestJSON,
 		Status:       auditStatus,
-		MetadataJSON: marshalJSON(map[string]any{"succeeded": succeeded, "failed": failed, "skipped": skipped}),
+		MetadataJSON: marshalJSON(map[string]any{"succeeded": succeeded, "failed": failed, "skipped": skipped, "fill_missing": fillMissing, "trigger_type": batch.TriggerType}),
 	})
 	return nil
 }
@@ -558,12 +600,19 @@ UPDATE platform_quota_batches
 SET status = ?, error_message = ?, completed_at = ?
 WHERE id = ?
 `, models.BalanceRunStatusFailed, cause.Error(), formatTime(completedAt), batch.ID)
+	actorType := models.AuditActorAdmin
+	actorLabel := batch.OperatorEmail
+	if batch.TriggerType == models.QuotaBatchTriggerScheduled {
+		actorType = models.AuditActorScheduler
+		actorLabel = "scheduler"
+		_ = s.updatePlatformQuotaScheduleLastRunTx(ctx, s.db(), completedAt, models.BalanceRunStatusFailed, cause.Error())
+	}
 	s.recordAuditBestEffort(ctx, BalanceMgmtAuditInput{
 		Category:     models.AuditCategoryPlatformQuota,
 		Action:       batch.ActionType,
-		ActorType:    models.AuditActorAdmin,
+		ActorType:    actorType,
 		ActorID:      batch.OperatorUpstreamUserID,
-		ActorLabel:   batch.OperatorEmail,
+		ActorLabel:   actorLabel,
 		TargetType:   "platform_quota_batch",
 		TargetID:     strconv.FormatInt(batch.ID, 10),
 		TargetLabel:  batch.BatchKey,
@@ -574,7 +623,7 @@ WHERE id = ?
 	return nil
 }
 
-func (s *Service) applyPlatformQuotaPatchesForUser(ctx context.Context, batchKey string, user sub2api.User, patches []PlatformQuotaPatch) models.PlatformQuotaBatchDetail {
+func (s *Service) applyPlatformQuotaPatchesForUser(ctx context.Context, batchKey string, user sub2api.User, patches []PlatformQuotaPatch, fillMissing bool) models.PlatformQuotaBatchDetail {
 	detail := models.PlatformQuotaBatchDetail{
 		DetailKey:        fmt.Sprintf("%s:%d", batchKey, user.ID),
 		UpstreamUserID:   user.ID,
@@ -594,7 +643,13 @@ func (s *Service) applyPlatformQuotaPatchesForUser(ctx context.Context, batchKey
 	}
 	detail.BeforeQuotasJSON = marshalJSON(existing)
 
-	merged := mergePlatformQuotas(existing, patches)
+	merged, changed := mergePlatformQuotasWithMode(existing, patches, fillMissing)
+	if fillMissing && !changed {
+		detail.AfterQuotasJSON = detail.BeforeQuotasJSON
+		detail.ResultDetailJSON = "[]"
+		detail.Status = models.ItemStatusSkipped
+		return detail
+	}
 	updated, err := s.upstream.UpdateUserPlatformQuotas(ctx, user.ID, merged)
 	if err != nil {
 		detail.Status = models.ItemStatusFailed
@@ -633,6 +688,11 @@ func (s *Service) resetPlatformQuotasForBatchUser(ctx context.Context, batchKey 
 }
 
 func mergePlatformQuotas(existing []sub2api.PlatformQuota, patches []PlatformQuotaPatch) []sub2api.PlatformQuotaInput {
+	merged, _ := mergePlatformQuotasWithMode(existing, patches, false)
+	return merged
+}
+
+func mergePlatformQuotasWithMode(existing []sub2api.PlatformQuota, patches []PlatformQuotaPatch, fillMissing bool) ([]sub2api.PlatformQuotaInput, bool) {
 	patchByPlatform := make(map[string]PlatformQuotaPatch, len(patches))
 	patchOrder := make([]string, 0, len(patches))
 	for _, p := range patches {
@@ -642,6 +702,7 @@ func mergePlatformQuotas(existing []sub2api.PlatformQuota, patches []PlatformQuo
 
 	out := make([]sub2api.PlatformQuotaInput, 0, len(existing)+len(patches))
 	seen := make(map[string]struct{}, len(existing)+len(patches))
+	changed := false
 
 	for _, item := range existing {
 		p := sub2api.NormalizeQuotaPlatform(item.Platform)
@@ -656,9 +717,13 @@ func mergePlatformQuotas(existing []sub2api.PlatformQuota, patches []PlatformQuo
 			MonthlyLimitUSD: copyFloatPtr(item.MonthlyLimitUSD),
 		}
 		if patch, ok := patchByPlatform[p]; ok {
-			merged.DailyLimitUSD = applyDimensionPatch(merged.DailyLimitUSD, patch.Daily)
-			merged.WeeklyLimitUSD = applyDimensionPatch(merged.WeeklyLimitUSD, patch.Weekly)
-			merged.MonthlyLimitUSD = applyDimensionPatch(merged.MonthlyLimitUSD, patch.Monthly)
+			var chD, chW, chM bool
+			merged.DailyLimitUSD, chD = applyDimensionPatchWithMode(merged.DailyLimitUSD, patch.Daily, fillMissing)
+			merged.WeeklyLimitUSD, chW = applyDimensionPatchWithMode(merged.WeeklyLimitUSD, patch.Weekly, fillMissing)
+			merged.MonthlyLimitUSD, chM = applyDimensionPatchWithMode(merged.MonthlyLimitUSD, patch.Monthly, fillMissing)
+			if chD || chW || chM {
+				changed = true
+			}
 		}
 		if merged.DailyLimitUSD != nil || merged.WeeklyLimitUSD != nil || merged.MonthlyLimitUSD != nil {
 			out = append(out, merged)
@@ -670,28 +735,44 @@ func mergePlatformQuotas(existing []sub2api.PlatformQuota, patches []PlatformQuo
 			continue
 		}
 		patch := patchByPlatform[p]
+		var chD, chW, chM bool
+		dVal, chD := applyDimensionPatchWithMode(nil, patch.Daily, fillMissing)
+		wVal, chW := applyDimensionPatchWithMode(nil, patch.Weekly, fillMissing)
+		mVal, chM := applyDimensionPatchWithMode(nil, patch.Monthly, fillMissing)
+		if chD || chW || chM {
+			changed = true
+		}
 		merged := sub2api.PlatformQuotaInput{
 			Platform:        p,
-			DailyLimitUSD:   applyDimensionPatch(nil, patch.Daily),
-			WeeklyLimitUSD:  applyDimensionPatch(nil, patch.Weekly),
-			MonthlyLimitUSD: applyDimensionPatch(nil, patch.Monthly),
+			DailyLimitUSD:   dVal,
+			WeeklyLimitUSD:  wVal,
+			MonthlyLimitUSD: mVal,
 		}
 		if merged.DailyLimitUSD != nil || merged.WeeklyLimitUSD != nil || merged.MonthlyLimitUSD != nil {
 			out = append(out, merged)
 		}
 	}
 
-	return out
+	if !fillMissing {
+		return out, true
+	}
+	return out, changed
 }
 
-func applyDimensionPatch(prev *float64, dim PlatformLimitDimension) *float64 {
+func applyDimensionPatchWithMode(prev *float64, dim PlatformLimitDimension, fillMissing bool) (*float64, bool) {
+	if fillMissing {
+		if dim.Op == models.QuotaOpSet && prev == nil {
+			return copyFloatPtr(dim.Value), true
+		}
+		return copyFloatPtr(prev), false
+	}
 	switch dim.Op {
 	case models.QuotaOpSet:
-		return copyFloatPtr(dim.Value)
+		return copyFloatPtr(dim.Value), true
 	case models.QuotaOpClear:
-		return nil
+		return nil, prev != nil
 	default:
-		return copyFloatPtr(prev)
+		return copyFloatPtr(prev), false
 	}
 }
 
@@ -779,6 +860,10 @@ func (s *Service) ListPlatformQuotaBatches(ctx context.Context, filter PlatformQ
 	args := make([]any, 0, 4)
 	if v := strings.TrimSpace(filter.ActionType); v != "" {
 		clauses = append(clauses, "action_type = ?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(filter.TriggerType); v != "" {
+		clauses = append(clauses, "trigger_type = ?")
 		args = append(args, v)
 	}
 	if v := strings.TrimSpace(filter.Status); v != "" {
@@ -914,6 +999,7 @@ INSERT INTO platform_quota_batch_details (
 
 func scanPlatformQuotaBatch(scanner interface{ Scan(...any) error }) (models.PlatformQuotaBatch, error) {
 	var item models.PlatformQuotaBatch
+	var fillMissingInt int
 	var createdAtRaw string
 	var completedAtRaw sql.NullString
 	err := scanner.Scan(
@@ -922,6 +1008,8 @@ func scanPlatformQuotaBatch(scanner interface{ Scan(...any) error }) (models.Pla
 		&item.ClientRequestID,
 		&item.RequestDigest,
 		&item.ClientIP,
+		&item.TriggerType,
+		&fillMissingInt,
 		&item.ActionType,
 		&item.RequestJSON,
 		&item.OperatorUpstreamUserID,
@@ -939,6 +1027,7 @@ func scanPlatformQuotaBatch(scanner interface{ Scan(...any) error }) (models.Pla
 	if err != nil {
 		return item, err
 	}
+	item.FillMissing = fillMissingInt != 0
 	if item.CreatedAt, err = parseNonNullTime(createdAtRaw); err != nil {
 		return item, err
 	}

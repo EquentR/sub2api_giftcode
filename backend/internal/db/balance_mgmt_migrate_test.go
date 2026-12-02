@@ -23,6 +23,7 @@ func TestMigrateCreatesBalanceMgmtAndOATablesIdempotently(t *testing.T) {
 		"balance_operation_run_details",
 		"platform_quota_batches",
 		"platform_quota_batch_details",
+		"platform_quota_schedule_rules",
 		"oa_app_secrets",
 		"oa_balance_recharges",
 		"oa_api_call_logs",
@@ -179,4 +180,10 @@ func TestMigrateUpgradesLegacyBalanceRunsAndQuotaBatchesPreservingDetailsFK(t *t
 	require.NoError(t, err)
 	_, err = store.DB.ExecContext(ctx, `INSERT INTO platform_quota_batches (batch_key, client_request_id, action_type, status, created_at) VALUES ('pending-pq', 'req-2', 'reset_windows', 'pending', '2026-12-02T00:00:00Z')`)
 	require.NoError(t, err)
+	_, err = store.DB.ExecContext(ctx, `INSERT INTO platform_quota_batches (batch_key, client_request_id, trigger_type, fill_missing, action_type, status, created_at) VALUES ('sched-pq', 'req-3', 'scheduled', 1, 'set_limits', 'pending', '2026-12-02T00:00:00Z')`)
+	require.NoError(t, err)
+	_, err = store.DB.ExecContext(ctx, `INSERT INTO platform_quota_schedule_rules (id, enabled, patches_json, interval_hours, timezone, created_at, updated_at) VALUES (1, 1, '[]', 1, 'Asia/Shanghai', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z')`)
+	require.NoError(t, err)
+	_, err = store.DB.ExecContext(ctx, `INSERT INTO platform_quota_schedule_rules (id, enabled, patches_json, interval_hours, timezone, created_at, updated_at) VALUES (2, 1, '[]', 1, 'Asia/Shanghai', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z')`)
+	require.Error(t, err)
 }

@@ -6,7 +6,7 @@
           <el-radio-button value="all">全量用户</el-radio-button>
           <el-radio-button value="selected">指定用户</el-radio-button>
         </el-radio-group>
-        <el-tag type="info" effect="light">预计命中 {{ matchedCount }} 人</el-tag>
+        <el-tag type="info" effect="light">{{ scopeHintText }}</el-tag>
       </div>
     </el-form-item>
 
@@ -22,14 +22,19 @@
         v-model="local.selected_user_ids"
         multiple
         filterable
+        remote
+        reserve-keyword
         collapse-tags
         collapse-tags-tooltip
-        placeholder="按邮箱或用户名搜索并勾选目标用户"
+        :remote-method="remoteSearchUsers"
+        :loading="searchingUsers"
+        placeholder="输入邮箱、用户名或 ID 搜索并勾选目标用户"
         style="width: 100%"
+        @visible-change="onDropdownVisibleChange"
         @change="emitUpdate"
       >
         <el-option
-          v-for="user in users"
+          v-for="user in displayOptions"
           :key="user.id"
           :label="userOptionLabel(user)"
           :value="user.id"
@@ -42,14 +47,19 @@
         v-model="local.excluded_user_ids"
         multiple
         filterable
+        remote
+        reserve-keyword
         collapse-tags
         collapse-tags-tooltip
-        placeholder="选择要从全量中排除的用户"
+        :remote-method="remoteSearchUsers"
+        :loading="searchingUsers"
+        placeholder="输入邮箱、用户名或 ID 搜索要排除的用户"
         style="width: 100%"
+        @visible-change="onDropdownVisibleChange"
         @change="emitUpdate"
       >
         <el-option
-          v-for="user in users"
+          v-for="user in displayOptions"
           :key="user.id"
           :label="userOptionLabel(user)"
           :value="user.id"
@@ -60,12 +70,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, watch } from 'vue'
-import type { TargetUserConfigPayload, UpstreamBalanceUser } from '@/api/balanceMgmt'
+import { computed, reactive, ref, watch } from 'vue'
+import { listBalanceMgmtUsers, type TargetUserConfigPayload, type UpstreamBalanceUser } from '@/api/balanceMgmt'
 
 const props = defineProps<{
   modelValue: TargetUserConfigPayload
-  users: UpstreamBalanceUser[]
+  seedUsers?: UpstreamBalanceUser[]
+  totalUsers?: number
 }>()
 
 const emit = defineEmits<{
@@ -80,6 +91,84 @@ const local = reactive<TargetUserConfigPayload>({
   excluded_user_ids: [...(props.modelValue.excluded_user_ids ?? [])],
 })
 
+const userCache = reactive<Record<number, UpstreamBalanceUser>>({})
+const searchOptions = ref<UpstreamBalanceUser[]>([])
+const searchingUsers = ref(false)
+const attemptedIDs = new Set<number>()
+let searchSeq = 0
+
+function rememberUsers(list: UpstreamBalanceUser[]) {
+  for (const user of list) {
+    if (!user || !user.id) continue
+    userCache[user.id] = user
+    attemptedIDs.add(user.id)
+  }
+}
+
+async function hydrateMissingIDs(ids: number[]) {
+  const missing: number[] = []
+  for (const id of ids) {
+    if (id > 0 && !userCache[id] && !attemptedIDs.has(id)) {
+      attemptedIDs.add(id)
+      missing.push(id)
+    }
+  }
+  for (let i = 0; i < missing.length; i += 50) {
+    const chunk = missing.slice(i, i + 50)
+    try {
+      const res = await listBalanceMgmtUsers({ ids: chunk })
+      rememberUsers(res.items ?? [])
+    } catch {
+      // Allow retry if transient error
+      for (const id of chunk) {
+        if (!userCache[id]) attemptedIDs.delete(id)
+      }
+    }
+  }
+}
+
+async function remoteSearchUsers(query: string) {
+  const seq = ++searchSeq
+  searchingUsers.value = true
+  try {
+    const res = await listBalanceMgmtUsers({
+      page: 1,
+      page_size: 20,
+      search: query.trim() || undefined,
+    })
+    if (seq !== searchSeq) {
+      return
+    }
+    const items = res.items ?? []
+    rememberUsers(items)
+    searchOptions.value = items
+  } catch {
+    // Keep existing options on transient error
+  } finally {
+    if (seq === searchSeq) {
+      searchingUsers.value = false
+    }
+  }
+}
+
+function onDropdownVisibleChange(visible: boolean) {
+  if (visible && searchOptions.value.length === 0) {
+    void remoteSearchUsers('')
+  }
+}
+
+watch(
+  () => props.seedUsers,
+  (list) => {
+    const safeList = list ?? []
+    rememberUsers(safeList)
+    if (searchOptions.value.length === 0 && safeList.length > 0) {
+      searchOptions.value = [...safeList]
+    }
+  },
+  { immediate: true, deep: true },
+)
+
 watch(
   () => props.modelValue,
   (val) => {
@@ -93,6 +182,14 @@ watch(
   { deep: true },
 )
 
+watch(
+  [() => local.selected_user_ids, () => local.excluded_user_ids],
+  ([selected, excluded]) => {
+    void hydrateMissingIDs([...selected, ...excluded])
+  },
+  { immediate: true, deep: true },
+)
+
 function emitUpdate() {
   emit('update:modelValue', {
     target_scope: local.target_scope,
@@ -103,6 +200,26 @@ function emitUpdate() {
   })
 }
 
+const displayOptions = computed(() => {
+  const activeIDs = local.target_scope === 'selected' ? local.selected_user_ids : local.excluded_user_ids
+  const out: UpstreamBalanceUser[] = []
+  const seen = new Set<number>()
+  for (const id of activeIDs) {
+    const cached = userCache[id]
+    if (cached && !seen.has(cached.id)) {
+      seen.add(cached.id)
+      out.push(cached)
+    }
+  }
+  for (const user of searchOptions.value) {
+    if (!seen.has(user.id)) {
+      seen.add(user.id)
+      out.push(user)
+    }
+  }
+  return out
+})
+
 function userOptionLabel(user: UpstreamBalanceUser): string {
   const name = user.username || user.email || `用户 ${user.id}`
   const tags: string[] = []
@@ -112,16 +229,16 @@ function userOptionLabel(user: UpstreamBalanceUser): string {
   return `${name} · ${user.email} (余额 $${Number(user.balance ?? 0).toFixed(2)})${suffix}`
 }
 
-const matchedCount = computed(() => {
-  const selectedSet = new Set(local.selected_user_ids)
-  const excludedSet = new Set(local.excluded_user_ids)
-  return props.users.filter((u) => {
-    if (local.target_scope === 'all' && excludedSet.has(u.id)) return false
-    if (local.target_scope === 'selected' && !selectedSet.has(u.id)) return false
-    if (local.exclude_admin && u.role?.toLowerCase() === 'admin') return false
-    if (local.exclude_disabled && u.status?.toLowerCase() !== 'active') return false
-    return true
-  }).length
+const scopeHintText = computed(() => {
+  if (local.target_scope === 'selected') {
+    return `已指定 ${local.selected_user_ids.length} 人`
+  }
+  const total = typeof props.totalUsers === 'number' ? props.totalUsers : 0
+  const base = total > 0 ? `总用户约 ${total} 人（执行时按过滤条件实时匹配）` : '全量范围（执行时按过滤条件实时匹配）'
+  if (local.excluded_user_ids.length > 0) {
+    return `${base} · 已手动排除 ${local.excluded_user_ids.length} 人`
+  }
+  return base
 })
 </script>
 

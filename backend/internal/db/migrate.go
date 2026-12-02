@@ -586,12 +586,34 @@ CREATE TABLE IF NOT EXISTS balance_operation_run_details (
 CREATE INDEX IF NOT EXISTS idx_balance_operation_run_details_run
   ON balance_operation_run_details(run_id, id ASC);
 
+CREATE TABLE IF NOT EXISTS platform_quota_schedule_rules (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  enabled INTEGER NOT NULL DEFAULT 0,
+  patches_json TEXT NOT NULL DEFAULT '[]',
+  target_scope TEXT NOT NULL DEFAULT 'all' CHECK (target_scope IN ('all', 'selected')),
+  exclude_admin INTEGER NOT NULL DEFAULT 1,
+  exclude_disabled INTEGER NOT NULL DEFAULT 1,
+  selected_user_ids_json TEXT NOT NULL DEFAULT '[]',
+  excluded_user_ids_json TEXT NOT NULL DEFAULT '[]',
+  interval_hours INTEGER NOT NULL DEFAULT 1 CHECK (interval_hours >= 1 AND interval_hours <= 168),
+  timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+  next_run_at TEXT NULL,
+  last_run_at TEXT NULL,
+  last_run_status TEXT NOT NULL DEFAULT '',
+  last_run_summary TEXT NOT NULL DEFAULT '',
+  updated_by_upstream_user_id INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS platform_quota_batches (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   batch_key TEXT NOT NULL UNIQUE,
   client_request_id TEXT NOT NULL DEFAULT '',
   request_digest TEXT NOT NULL DEFAULT '',
   client_ip TEXT NOT NULL DEFAULT '',
+  trigger_type TEXT NOT NULL DEFAULT 'manual' CHECK (trigger_type IN ('manual', 'scheduled')),
+  fill_missing INTEGER NOT NULL DEFAULT 0,
   action_type TEXT NOT NULL CHECK (action_type IN ('set_limits', 'reset_windows')),
   request_json TEXT NOT NULL DEFAULT '{}',
   operator_upstream_user_id INTEGER NOT NULL DEFAULT 0,
@@ -1609,6 +1631,8 @@ func (s *Store) ensureBalanceMgmtAsyncColumnsAndStatus(ctx context.Context) erro
 		"client_request_id": "TEXT NOT NULL DEFAULT ''",
 		"request_digest":    "TEXT NOT NULL DEFAULT ''",
 		"client_ip":         "TEXT NOT NULL DEFAULT ''",
+		"trigger_type":      "TEXT NOT NULL DEFAULT 'manual'",
+		"fill_missing":      "INTEGER NOT NULL DEFAULT 0",
 	}); err != nil {
 		return err
 	}
@@ -1627,7 +1651,7 @@ func (s *Store) ensureBalanceMgmtAsyncColumnsAndStatus(ctx context.Context) erro
 	if err := s.DB.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'platform_quota_batches'`).Scan(&batchesSQL); err != nil {
 		return err
 	}
-	if !strings.Contains(batchesSQL, "'pending'") || !strings.Contains(batchesSQL, "request_digest") {
+	if !strings.Contains(batchesSQL, "'pending'") || !strings.Contains(batchesSQL, "request_digest") || !strings.Contains(batchesSQL, "trigger_type") || !strings.Contains(batchesSQL, "fill_missing") {
 		if err := s.rebuildPlatformQuotaBatchesTable(ctx); err != nil {
 			return err
 		}
@@ -1743,6 +1767,8 @@ func (s *Store) rebuildPlatformQuotaBatchesTable(ctx context.Context) error {
   client_request_id TEXT NOT NULL DEFAULT '',
   request_digest TEXT NOT NULL DEFAULT '',
   client_ip TEXT NOT NULL DEFAULT '',
+  trigger_type TEXT NOT NULL DEFAULT 'manual' CHECK (trigger_type IN ('manual', 'scheduled')),
+  fill_missing INTEGER NOT NULL DEFAULT 0,
   action_type TEXT NOT NULL CHECK (action_type IN ('set_limits', 'reset_windows')),
   request_json TEXT NOT NULL DEFAULT '{}',
   operator_upstream_user_id INTEGER NOT NULL DEFAULT 0,
@@ -1758,12 +1784,12 @@ func (s *Store) rebuildPlatformQuotaBatchesTable(ctx context.Context) error {
   completed_at TEXT NULL
 )`,
 			`INSERT INTO platform_quota_batches_new (
-  id, batch_key, client_request_id, request_digest, client_ip, action_type, request_json,
+  id, batch_key, client_request_id, request_digest, client_ip, trigger_type, fill_missing, action_type, request_json,
   operator_upstream_user_id, operator_email, status, total_users, matched_users,
   succeeded_users, failed_users, skipped_users, error_message, created_at, completed_at
 )
 SELECT
-  id, batch_key, client_request_id, request_digest, client_ip, action_type, request_json,
+  id, batch_key, client_request_id, request_digest, client_ip, trigger_type, fill_missing, action_type, request_json,
   operator_upstream_user_id, operator_email, status, total_users, matched_users,
   succeeded_users, failed_users, skipped_users, error_message, created_at, completed_at
 FROM platform_quota_batches`,

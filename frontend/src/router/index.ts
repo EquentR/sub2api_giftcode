@@ -14,6 +14,7 @@ import AdminCompensationView from '@/views/AdminCompensationView.vue'
 import AdminResetBonusView from '@/views/AdminResetBonusView.vue'
 import AdminBalanceManagementView from '@/views/AdminBalanceManagementView.vue'
 import AdminOAIntegrationView from '@/views/AdminOAIntegrationView.vue'
+import AdminOAIntegrationDocsView from '@/views/AdminOAIntegrationDocsView.vue'
 
 const router = createRouter({
   history: createWebHistory(),
@@ -34,6 +35,7 @@ const router = createRouter({
     { path: '/admin/reset-bonuses', name: 'admin-reset-bonuses', component: AdminResetBonusView, meta: { requiresAuth: true, requiresAdmin: true } },
     { path: '/admin/balance-management', name: 'admin-balance-management', component: AdminBalanceManagementView, meta: { requiresAuth: true, requiresAdmin: true } },
     { path: '/admin/oa-integration', name: 'admin-oa-integration', component: AdminOAIntegrationView, meta: { requiresAuth: true, requiresAdmin: true } },
+    { path: '/admin/oa-integration/docs', name: 'admin-oa-docs', component: AdminOAIntegrationDocsView, meta: { requiresAuth: true, requiresAdmin: true } },
   ],
 })
 

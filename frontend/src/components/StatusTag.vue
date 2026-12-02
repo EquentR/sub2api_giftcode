@@ -39,6 +39,7 @@ const preset = computed(() => {
     completed: { type: 'success', label: '已完成' },
     completed_with_failures: { type: 'warning', label: '部分失败' },
     skipped_missed: { type: 'warning', label: '已跳过(错过)' },
+    skipped_all: { type: 'info', label: '全部已配置(跳过)' },
     skipped: { type: 'info', label: '已跳过' },
     partial_success: { type: 'warning', label: '部分成功' },
     success: { type: 'success', label: '成功' },

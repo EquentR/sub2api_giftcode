@@ -42,6 +42,11 @@ const (
 	QuotaActionSetLimits    = "set_limits"
 	QuotaActionResetWindows = "reset_windows"
 
+	QuotaBatchTriggerManual    = "manual"
+	QuotaBatchTriggerScheduled = "scheduled"
+
+	QuotaScheduleStatusSkippedAll = "skipped_all"
+
 	QuotaOpUnchanged = "unchanged"
 	QuotaOpSet       = "set"
 	QuotaOpClear     = "clear"
@@ -158,12 +163,46 @@ type BalanceOperationRunDetail struct {
 	UpdatedAt             time.Time `json:"updated_at"`
 }
 
+type PlatformLimitDimension struct {
+	Op    string   `json:"op"`
+	Value *float64 `json:"value,omitempty"`
+}
+
+type PlatformQuotaPatch struct {
+	Platform string                 `json:"platform"`
+	Daily    PlatformLimitDimension `json:"daily"`
+	Weekly   PlatformLimitDimension `json:"weekly"`
+	Monthly  PlatformLimitDimension `json:"monthly"`
+}
+
+type PlatformQuotaScheduleRule struct {
+	ID                    int64                `json:"id"`
+	Enabled               bool                 `json:"enabled"`
+	Patches               []PlatformQuotaPatch `json:"patches"`
+	TargetScope           string               `json:"target_scope"`
+	ExcludeAdmin          bool                 `json:"exclude_admin"`
+	ExcludeDisabled       bool                 `json:"exclude_disabled"`
+	SelectedUserIDs       []int64              `json:"selected_user_ids"`
+	ExcludedUserIDs       []int64              `json:"excluded_user_ids"`
+	IntervalHours         int                  `json:"interval_hours"`
+	Timezone              string               `json:"timezone"`
+	NextRunAt             *time.Time           `json:"next_run_at,omitempty"`
+	LastRunAt             *time.Time           `json:"last_run_at,omitempty"`
+	LastRunStatus         string               `json:"last_run_status"`
+	LastRunSummary        string               `json:"last_run_summary"`
+	UpdatedByUpstreamUser int64                `json:"updated_by_upstream_user_id"`
+	CreatedAt             *time.Time           `json:"created_at,omitempty"`
+	UpdatedAt             *time.Time           `json:"updated_at,omitempty"`
+}
+
 type PlatformQuotaBatch struct {
 	ID                     int64      `json:"id"`
 	BatchKey               string     `json:"batch_key"`
 	ClientRequestID        string     `json:"client_request_id,omitempty"`
 	RequestDigest          string     `json:"-"`
 	ClientIP               string     `json:"-"`
+	TriggerType            string     `json:"trigger_type"`
+	FillMissing            bool       `json:"fill_missing"`
 	ActionType             string     `json:"action_type"`
 	RequestJSON            string     `json:"request_json"`
 	OperatorUpstreamUserID int64      `json:"operator_upstream_user_id"`

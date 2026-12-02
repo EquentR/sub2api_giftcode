@@ -11,7 +11,6 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"sub2api-giftcode/backend/internal/app"
-	"sub2api-giftcode/backend/internal/sub2api"
 )
 
 type toggleRuleRequest struct {
@@ -90,17 +89,59 @@ func parseOptionalInt64Query(c *gin.Context, name string) (int64, bool) {
 	return val, true
 }
 
+func parseOptionalIDListQuery(c *gin.Context, name string, maxCount int) ([]int64, bool) {
+	raw := strings.TrimSpace(c.Query(name))
+	if raw == "" {
+		return nil, true
+	}
+	parts := strings.Split(raw, ",")
+	seen := make(map[int64]struct{}, len(parts))
+	out := make([]int64, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			writeError(c, http.StatusBadRequest, "invalid "+name)
+			return nil, false
+		}
+		id, err := strconv.ParseInt(trimmed, 10, 64)
+		if err != nil || id <= 0 {
+			writeError(c, http.StatusBadRequest, "invalid "+name)
+			return nil, false
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+		if maxCount > 0 && len(out) > maxCount {
+			writeError(c, http.StatusBadRequest, "too many "+name)
+			return nil, false
+		}
+	}
+	return out, true
+}
+
 func (h *Handlers) ListBalanceMgmtUsers(c *gin.Context) {
+	page, pageSize, ok := parsePageQuery(c)
+	if !ok {
+		return
+	}
+	ids, ok := parseOptionalIDListQuery(c, "ids", 50)
+	if !ok {
+		return
+	}
 	sessionUser, _ := getSessionUser(c)
-	users, err := h.service.ListUpstreamUsersForBalanceMgmt(c.Request.Context(), sessionUser)
+	usersPage, err := h.service.ListUpstreamUsersForBalanceMgmt(c.Request.Context(), sessionUser, app.UpstreamBalanceUsersFilter{
+		Page:     page,
+		PageSize: pageSize,
+		Search:   strings.TrimSpace(c.Query("search")),
+		IDs:      ids,
+	})
 	if err != nil {
 		writeServiceError(c, err)
 		return
 	}
-	writeSuccess(c, gin.H{
-		"users":             users,
-		"allowed_platforms": sub2api.AllowedQuotaPlatforms,
-	})
+	writeSuccess(c, usersPage)
 }
 
 func (h *Handlers) GetUserPlatformQuotas(c *gin.Context) {
@@ -354,16 +395,55 @@ func (h *Handlers) ListPlatformQuotaBatches(c *gin.Context) {
 		return
 	}
 	res, err := h.service.ListPlatformQuotaBatches(c.Request.Context(), app.PlatformQuotaBatchesFilter{
-		ActionType: c.Query("action_type"),
-		Status:     c.Query("status"),
-		Page:       page,
-		PageSize:   pageSize,
+		ActionType:  c.Query("action_type"),
+		TriggerType: c.Query("trigger_type"),
+		Status:      c.Query("status"),
+		Page:        page,
+		PageSize:    pageSize,
 	})
 	if err != nil {
 		writeServiceError(c, err)
 		return
 	}
 	writeSuccess(c, res)
+}
+
+func (h *Handlers) GetPlatformQuotaScheduleRule(c *gin.Context) {
+	rule, err := h.service.GetPlatformQuotaScheduleRule(c.Request.Context())
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeSuccess(c, rule)
+}
+
+func (h *Handlers) SavePlatformQuotaScheduleRule(c *gin.Context) {
+	var req app.PlatformQuotaScheduleRuleInput
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	sessionUser, _ := getSessionUser(c)
+	saved, err := h.service.SavePlatformQuotaScheduleRule(c.Request.Context(), sessionUser, req)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeSuccess(c, saved)
+}
+
+func (h *Handlers) RunPlatformQuotaScheduleRuleNow(c *gin.Context) {
+	clientRequestID, ok := bindOptionalClientRequestID(c)
+	if !ok {
+		return
+	}
+	sessionUser, _ := getSessionUser(c)
+	batch, err := h.service.RunPlatformQuotaScheduleRuleNow(c.Request.Context(), sessionUser, clientRequestID)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeAccepted(c, batch)
 }
 
 func (h *Handlers) GetPlatformQuotaBatch(c *gin.Context) {

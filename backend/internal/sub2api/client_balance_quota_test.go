@@ -235,3 +235,40 @@ func TestClientPlatformQuotasCRUDAndReset(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, "OpenAI", input[0].Platform)
 }
+
+func TestClientListUsersPage(t *testing.T) {
+	deletedAt := time.Now().UTC()
+	var calls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		require.Equal(t, http.MethodGet, r.Method)
+		require.Equal(t, "/api/v1/admin/users", r.URL.Path)
+		require.Equal(t, "false", r.URL.Query().Get("include_subscriptions"))
+		require.Equal(t, "2", r.URL.Query().Get("page"))
+		require.Equal(t, "10", r.URL.Query().Get("page_size"))
+		require.Equal(t, "alice", r.URL.Query().Get("search"))
+
+		writeEnvelope(w, paginatedEnvelope[User]{
+			Items: []User{
+				{ID: 2, Email: "alice@example.com", Username: "alice", Role: "user", Status: "active", Balance: 25},
+				{ID: 99, Email: "deleted@example.com", Username: "deleted", DeletedAt: &deletedAt},
+			},
+			Total:    21,
+			Page:     2,
+			PageSize: 10,
+			Pages:    0,
+		})
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, "admin-key")
+	out, err := client.ListUsersPage(context.Background(), 2, 10, "  alice ")
+	require.NoError(t, err)
+	require.Equal(t, 1, calls)
+	require.Len(t, out.Items, 1)
+	require.Equal(t, int64(2), out.Items[0].ID)
+	require.Equal(t, int64(21), out.Total)
+	require.Equal(t, 2, out.Page)
+	require.Equal(t, 10, out.PageSize)
+	require.Equal(t, 3, out.Pages)
+}

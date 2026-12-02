@@ -7,7 +7,7 @@
       </div>
 
       <el-menu
-        :default-active="route.path"
+        :default-active="activeMenuPath"
         class="menu"
         background-color="#ffffff"
         text-color="#1f2937"
@@ -61,7 +61,7 @@
       </el-menu>
     </el-aside>
 
-    <el-container>
+    <el-container class="app-workspace">
       <el-header class="app-header">
         <div>
           <div class="header-title">{{ title }}</div>
@@ -83,7 +83,7 @@
           <el-button class="logout-button" :icon="SwitchButton" @click="onLogout">退出登录</el-button>
         </div>
       </el-header>
-      <el-main class="page">
+      <el-main class="page app-main">
         <slot />
       </el-main>
     </el-container>
@@ -113,6 +113,7 @@ const route = useRoute()
 
 const subtitle = computed(() => props.subtitle ?? '')
 const sessionUserLabel = computed(() => formatUserDisplayName(session.user))
+const activeMenuPath = computed(() => (route.path.startsWith('/admin/oa-integration') ? '/admin/oa-integration' : route.path))
 
 watchEffect(() => {
   const brandTitle = branding.title.trim()
@@ -139,10 +140,30 @@ async function onMenuSelect(index: string) {
 </script>
 
 <style scoped>
+.app-shell {
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+}
+
 .app-sidebar {
   background: #fff;
   border-right: 1px solid #dfe6ef;
-  min-height: 100vh;
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  flex-shrink: 0;
+}
+
+.app-workspace {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 .brand {
@@ -164,12 +185,23 @@ async function onMenuSelect(index: string) {
 }
 
 .app-header {
+  flex-shrink: 0;
+  height: auto;
+  min-height: 60px;
+  padding: 10px 20px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
   background: #eef2f6;
   border-bottom: 1px solid #dfe6ef;
+}
+
+.app-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
 }
 
 .header-title {
@@ -196,13 +228,27 @@ async function onMenuSelect(index: string) {
   .app-shell {
     display: flex;
     flex-direction: column;
+    height: auto;
+    min-height: 100vh;
+    overflow: visible;
   }
 
   .app-sidebar {
     width: 100% !important;
+    height: auto;
     min-height: auto;
+    overflow: visible;
     border-right: 0;
     border-bottom: 1px solid #dfe6ef;
+  }
+
+  .app-workspace {
+    height: auto;
+    overflow: visible;
+  }
+
+  .app-main {
+    overflow: visible;
   }
 
   .brand {

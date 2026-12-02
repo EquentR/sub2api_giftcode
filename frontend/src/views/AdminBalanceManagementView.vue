@@ -142,9 +142,17 @@
               <StatusTag :status="row.status" />
             </template>
           </el-table-column>
-          <el-table-column label="统计 (匹配/成/败/跳)" min-width="170">
+          <el-table-column label="统计 (匹配/成/败/跳)" min-width="175">
             <template #default="{ row }">
-              {{ row.matched_users }} / {{ row.succeeded_users }} / {{ row.failed_users }} / {{ row.skipped_users }}
+              <div>{{ row.matched_users }} / {{ row.succeeded_users }} / {{ row.failed_users }} / {{ row.skipped_users }}</div>
+              <el-progress
+                v-if="isAsyncActiveStatus(row.status)"
+                style="margin-top: 4px"
+                :percentage="computeBatchProgressPercent(row)"
+                :indeterminate="row.status === 'pending' || row.matched_users === 0 || row.pending_action === 'retry_failed'"
+                :stroke-width="6"
+                :show-text="false"
+              />
             </template>
           </el-table-column>
           <el-table-column label="回收 / 下发 (USD)" min-width="170">
@@ -220,10 +228,10 @@
         <div class="quota-grid">
           <!-- 批量设置平台限额 -->
           <div class="sub-card">
-            <div class="toolbar">
+              <div class="toolbar">
               <div>
                 <div class="section-title">批量设置平台日/周/月限额（合并更新）</div>
-                <div class="muted">仅更新显式指定“设置”或“清空”的维度，保留未选平台及未修改维度的原配置；暂不支持设为 0。</div>
+                <div class="muted">仅更新显式指定“设置”或“清空”的维度，保留未选平台及未修改维度的原配置；可开启按小时定时补全缺失维护。</div>
               </div>
               <el-button
                 type="primary"
@@ -234,6 +242,14 @@
                 {{ hasActiveQuotaBatch ? '批处理执行中...' : '执行批量设置' }}
               </el-button>
             </div>
+
+            <AsyncBatchProgressCard
+              v-if="cardQuotaSetBatch"
+              :batch="cardQuotaSetBatch"
+              :title="`设置批次 #${cardQuotaSetBatch.id}`"
+              @details="openQuotaBatchDetails(cardQuotaSetBatch)"
+              @dismiss="cardQuotaSetBatch = null"
+            />
 
             <el-form label-position="top">
               <el-form-item label="选择目标平台（可多选）" required>
@@ -277,7 +293,76 @@
                 </div>
               </div>
 
-              <TargetUserPicker v-model="quotaSetTarget" :users="users" />
+              <TargetUserPicker v-model="quotaSetTarget" :seed-users="usersPage.items" :total-users="usersPage.total" />
+
+              <div class="maintenance-box">
+                <div class="maintenance-box__head">
+                  <div class="maintenance-box__title">
+                    <span>定时自动补全（按小时）</span>
+                    <el-tag size="small" :type="quotaMaintenanceForm.enabled ? 'success' : 'info'" effect="light">
+                      {{ quotaMaintenanceForm.enabled ? '已开启' : '未启用' }}
+                    </el-tag>
+                    <el-tag v-if="quotaMaintenanceDirty" size="small" type="warning" effect="plain">未保存更改</el-tag>
+                  </div>
+                  <el-switch v-model="quotaMaintenanceForm.enabled" />
+                </div>
+                <div class="muted maintenance-box__desc">
+                  使用上方已选平台、金额与人群过滤规则按小时巡检；仅补全尚未配置或当前为“不限”的维度（不覆盖已有数值）；全部跳过时不保留空批次记录。
+                </div>
+                <div class="maintenance-box__controls">
+                  <div class="maintenance-box__field">
+                    <span>每</span>
+                    <el-input-number
+                      v-model="quotaMaintenanceForm.interval_hours"
+                      :min="1"
+                      :max="168"
+                      size="small"
+                      controls-position="right"
+                      style="width: 96px"
+                    />
+                    <span>小时检查一次</span>
+                  </div>
+                  <el-select
+                    v-model="quotaMaintenanceForm.timezone"
+                    filterable
+                    allow-create
+                    default-first-option
+                    size="small"
+                    placeholder="时区"
+                    style="width: 215px"
+                  >
+                    <el-option v-for="tz in COMMON_TIMEZONES" :key="tz.value" :label="tz.label" :value="tz.value" />
+                  </el-select>
+                  <div class="maintenance-box__actions">
+                    <el-button size="small" type="primary" plain :loading="savingQuotaSchedule" @click="saveQuotaMaintenanceRule">
+                      保存定时配置
+                    </el-button>
+                    <el-button
+                      size="small"
+                      :disabled="hasActiveQuotaBatch || !hasSavedQuotaMaintenancePatches || quotaMaintenanceDirty"
+                      :loading="runningQuotaScheduleNow"
+                      @click="triggerQuotaMaintenanceNow"
+                    >
+                      立即补全一次
+                    </el-button>
+                  </div>
+                </div>
+                <div v-if="quotaScheduleRule?.created_at" class="maintenance-box__status muted">
+                  <div>
+                    <span>已保存策略：</span>
+                    <StatusTag :status="quotaScheduleRule.enabled ? 'enabled' : 'disabled'" />
+                    <span> · {{ formatQuotaScheduleRuleScope(quotaScheduleRule) }}</span>
+                    <span v-if="quotaScheduleRule.enabled && quotaScheduleRule.next_run_at">
+                      · 下次巡检：{{ formatDateTime(quotaScheduleRule.next_run_at) }}
+                    </span>
+                  </div>
+                  <div v-if="quotaScheduleRule.last_run_at" style="margin-top: 4px">
+                    <span>上次巡检：{{ formatDateTime(quotaScheduleRule.last_run_at) }} · </span>
+                    <StatusTag :status="quotaScheduleRule.last_run_status" />
+                    <span v-if="quotaScheduleRule.last_run_summary"> · {{ quotaScheduleRule.last_run_summary }}</span>
+                  </div>
+                </div>
+              </div>
             </el-form>
           </div>
 
@@ -298,6 +383,14 @@
               </el-button>
             </div>
 
+            <AsyncBatchProgressCard
+              v-if="cardQuotaResetBatch"
+              :batch="cardQuotaResetBatch"
+              :title="`重置批次 #${cardQuotaResetBatch.id}`"
+              @details="openQuotaBatchDetails(cardQuotaResetBatch)"
+              @dismiss="cardQuotaResetBatch = null"
+            />
+
             <el-form label-position="top">
               <el-form-item label="目标平台（留空代表全部已配置平台）">
                 <el-select v-model="quotaResetPlatforms" multiple filterable clearable collapse-tags placeholder="留空则重置用户全部已配置平台" style="width: 100%">
@@ -305,7 +398,7 @@
                 </el-select>
               </el-form-item>
 
-              <TargetUserPicker v-model="quotaResetTarget" :users="users" />
+              <TargetUserPicker v-model="quotaResetTarget" :seed-users="usersPage.items" :total-users="usersPage.total" />
             </el-form>
           </div>
         </div>
@@ -316,15 +409,24 @@
         <div class="toolbar">
           <div>
             <div class="section-title">用户实时余额与平台限额查询</div>
-            <div class="muted">可搜索单用户查看当前账户余额与各平台日/周/月已用额度，并快捷设置或重置单用户限额。</div>
+            <div class="muted">支持按邮箱、用户名或 ID 分页查询当前账户余额与各平台日/周/月已用额度，并快捷设置或重置单用户限额。</div>
           </div>
           <div class="toolbar-actions">
-            <el-input v-model="userSearch" :prefix-icon="Search" clearable placeholder="搜索邮箱、用户名或 ID" style="width: 240px" />
-            <el-button :icon="Refresh" :loading="loadingUsers" @click="loadUsers">刷新用户</el-button>
+            <el-input
+              v-model="userSearch"
+              :prefix-icon="Search"
+              clearable
+              placeholder="搜索邮箱、用户名或 ID"
+              style="width: 240px"
+              @keyup.enter="loadUsers(1)"
+              @clear="loadUsers(1)"
+            />
+            <el-button type="primary" :icon="Search" :loading="loadingUsers" @click="loadUsers(1)">查询</el-button>
+            <el-button :icon="Refresh" :loading="loadingUsers" @click="loadUsers(usersPage.page)">刷新用户</el-button>
           </div>
         </div>
 
-        <el-table :data="filteredUsers" stripe size="small" style="width: 100%" max-height="360">
+        <el-table v-loading="loadingUsers" :data="usersPage.items" stripe size="small" style="width: 100%">
           <el-table-column prop="id" label="ID" width="75" />
           <el-table-column prop="email" label="邮箱" min-width="210" />
           <el-table-column prop="username" label="用户名" min-width="140" />
@@ -359,6 +461,17 @@
             </template>
           </el-table-column>
         </el-table>
+        <el-pagination
+          v-if="usersPage.total > 0"
+          class="list-pagination"
+          layout="total, sizes, prev, pager, next"
+          :page-sizes="[10, 20, 50]"
+          :total="usersPage.total"
+          :current-page="usersPage.page"
+          :page-size="usersPage.page_size"
+          @current-change="loadUsers"
+          @size-change="onUsersPageSizeChange"
+        />
 
         <el-divider />
 
@@ -368,17 +481,28 @@
         </div>
         <el-table :data="quotaBatchesPage.items" stripe size="small" style="width: 100%">
           <el-table-column prop="id" label="ID" width="70" />
-          <el-table-column label="类型" width="120">
-            <template #default="{ row }">{{ row.action_type === 'set_limits' ? '批量设置' : '批量重置' }}</template>
+          <el-table-column label="类型" width="150">
+            <template #default="{ row }">
+              <span>{{ row.action_type === 'set_limits' ? (row.fill_missing ? '补全限额' : '批量设置') : '批量重置' }}</span>
+              <el-tag v-if="row.trigger_type === 'scheduled'" size="small" type="info" effect="plain" style="margin-left: 6px">定时</el-tag>
+            </template>
           </el-table-column>
           <el-table-column label="状态" width="120">
             <template #default="{ row }">
               <StatusTag :status="row.status" />
             </template>
           </el-table-column>
-          <el-table-column label="统计 (匹配/成/败/跳)" width="170">
+          <el-table-column label="统计 (匹配/成/败/跳)" width="180">
             <template #default="{ row }">
-              {{ row.matched_users }} / {{ row.succeeded_users }} / {{ row.failed_users }} / {{ row.skipped_users }}
+              <div>{{ row.matched_users }} / {{ row.succeeded_users }} / {{ row.failed_users }} / {{ row.skipped_users }}</div>
+              <el-progress
+                v-if="isAsyncActiveStatus(row.status)"
+                style="margin-top: 4px"
+                :percentage="computeBatchProgressPercent(row)"
+                :indeterminate="row.status === 'pending' || row.matched_users === 0"
+                :stroke-width="6"
+                :show-text="false"
+              />
             </template>
           </el-table-column>
           <el-table-column prop="operator_email" label="操作人" min-width="170" />
@@ -499,7 +623,7 @@
         <ScheduleConfigPicker v-model="ruleScheduleModel" />
 
         <el-divider style="margin: 14px 0" />
-        <TargetUserPicker v-model="ruleTargetModel" :users="users" />
+        <TargetUserPicker v-model="ruleTargetModel" :seed-users="usersPage.items" :total-users="usersPage.total" />
 
         <el-form-item label="顺带重置限额">
           <el-checkbox v-model="ruleForm.reset_platform_quotas">执行后顺带重置用户平台限额（日/周/月全窗口）</el-checkbox>
@@ -533,7 +657,7 @@
         <el-form-item label="操作备注">
           <el-input v-model="adhocForm.note" maxlength="200" placeholder="可选备注" />
         </el-form-item>
-        <TargetUserPicker v-model="adhocTargetModel" :users="users" />
+        <TargetUserPicker v-model="adhocTargetModel" :seed-users="usersPage.items" :total-users="usersPage.total" />
         <el-form-item label="顺带重置限额">
           <el-checkbox v-model="adhocForm.reset_platform_quotas">顺带重置用户平台限额（全部窗口）</el-checkbox>
         </el-form-item>
@@ -551,24 +675,33 @@
 
     <!-- 余额执行明细弹窗 -->
     <el-dialog v-model="runDetailDialogVisible" title="余额执行明细" width="min(980px, calc(100vw - 24px))">
-      <div v-if="activeRun" style="margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px">
-        <div class="muted" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-          <span>批次：{{ activeRun.run_key }} · 模式：{{ formatBalanceModeLabel(activeRun.mode) }}</span>
-          <StatusTag :status="activeRun.status" />
-          <span v-if="isAsyncActiveStatus(activeRun.status)">
-            ({{ getProcessedUserCount(activeRun) }} / {{ activeRun.matched_users }})
-          </span>
+      <div v-if="activeRun" style="margin-bottom: 12px">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px">
+          <div class="muted" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+            <span>批次：{{ activeRun.run_key }} · 模式：{{ formatBalanceModeLabel(activeRun.mode) }}</span>
+            <StatusTag :status="activeRun.status" />
+            <span>
+              (匹配 {{ activeRun.matched_users }} · 成功 {{ activeRun.succeeded_users }} · 失败 {{ activeRun.failed_users }} · 跳过 {{ activeRun.skipped_users }})
+            </span>
+          </div>
+          <el-button
+            v-if="activeRun.failed_users > 0 && !isAsyncActiveStatus(activeRun.status)"
+            type="warning"
+            size="small"
+            :disabled="hasActiveBalanceRun || retryingRunId !== null"
+            :loading="retryingRunId === activeRun.id"
+            @click="onRetryRun(activeRun)"
+          >
+            重试失败项
+          </el-button>
         </div>
-        <el-button
-          v-if="activeRun.failed_users > 0 && !isAsyncActiveStatus(activeRun.status)"
-          type="warning"
-          size="small"
-          :disabled="hasActiveBalanceRun || retryingRunId !== null"
-          :loading="retryingRunId === activeRun.id"
-          @click="onRetryRun(activeRun)"
-        >
-          重试失败项
-        </el-button>
+        <el-progress
+          v-if="isAsyncActiveStatus(activeRun.status)"
+          style="margin-top: 8px"
+          :percentage="computeBatchProgressPercent(activeRun)"
+          :indeterminate="activeRun.status === 'pending' || activeRun.matched_users === 0 || activeRun.pending_action === 'retry_failed'"
+          :stroke-width="8"
+        />
       </div>
       <el-table v-loading="loadingRunDetails" :data="runDetails" stripe size="small" max-height="460">
         <el-table-column prop="email" label="邮箱" min-width="190" />
@@ -592,12 +725,21 @@
 
     <!-- 平台限额批次回放弹窗 -->
     <el-dialog v-model="quotaDetailDialogVisible" title="平台限额批次明细" width="min(920px, calc(100vw - 24px))">
-      <div v-if="activeQuotaBatch" style="margin-bottom: 12px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap" class="muted">
-        <span>批次：{{ activeQuotaBatch.batch_key }}</span>
-        <StatusTag :status="activeQuotaBatch.status" />
-        <span v-if="isAsyncActiveStatus(activeQuotaBatch.status)">
-          ({{ getProcessedUserCount(activeQuotaBatch) }} / {{ activeQuotaBatch.matched_users }})
-        </span>
+      <div v-if="activeQuotaBatch" style="margin-bottom: 12px" class="muted">
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+          <span>批次：{{ activeQuotaBatch.batch_key }}</span>
+          <StatusTag :status="activeQuotaBatch.status" />
+          <span>
+            (匹配 {{ activeQuotaBatch.matched_users }} · 成功 {{ activeQuotaBatch.succeeded_users }} · 失败 {{ activeQuotaBatch.failed_users }} · 跳过 {{ activeQuotaBatch.skipped_users }})
+          </span>
+        </div>
+        <el-progress
+          v-if="isAsyncActiveStatus(activeQuotaBatch.status)"
+          style="margin-top: 8px"
+          :percentage="computeBatchProgressPercent(activeQuotaBatch)"
+          :indeterminate="activeQuotaBatch.status === 'pending' || activeQuotaBatch.matched_users === 0"
+          :stroke-width="8"
+        />
       </div>
       <el-table v-loading="loadingQuotaDetails" :data="quotaBatchDetails" stripe size="small" max-height="460">
         <el-table-column prop="email" label="邮箱" min-width="190" />
@@ -706,7 +848,14 @@
           </div>
         </el-form-item>
         <el-form-item>
-          <el-button type="primary" :disabled="hasActiveQuotaBatch" :loading="savingSingleUserQuota" @click="submitSingleUserQuotaPatch">应用到该用户</el-button>
+          <el-button
+            type="primary"
+            :disabled="hasActiveQuotaBatch || resettingUserId !== null || resettingPlatformKey !== null"
+            :loading="savingSingleUserQuota"
+            @click="submitSingleUserQuotaPatch"
+          >
+            应用到该用户
+          </el-button>
         </el-form-item>
       </el-form>
     </el-drawer>
@@ -738,6 +887,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { CaretRight, Delete, Edit, Plus, Refresh, Search } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import AppLayout from '@/components/AppLayout.vue'
+import AsyncBatchProgressCard from '@/components/AsyncBatchProgressCard.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import ScheduleConfigPicker from '@/components/ScheduleConfigPicker.vue'
 import TargetUserPicker from '@/components/TargetUserPicker.vue'
@@ -748,6 +898,7 @@ import {
   deleteBalanceScheduleRule,
   getBalanceOperationRun,
   getPlatformQuotaBatch,
+  getPlatformQuotaScheduleRule,
   getUserPlatformQuotas,
   listBalanceMgmtAuditLogs,
   listBalanceMgmtUsers,
@@ -759,6 +910,8 @@ import {
   retryFailedBalanceOperationRun,
   runAdhocBalanceOperation,
   runBalanceScheduleRuleNow,
+  runPlatformQuotaScheduleRuleNow,
+  savePlatformQuotaScheduleRule,
   toggleBalanceScheduleRule,
   updateBalanceScheduleRule,
   type BalanceMgmtAuditLog,
@@ -769,11 +922,14 @@ import {
   type PlatformQuota,
   type PlatformQuotaBatch,
   type PlatformQuotaBatchDetail,
+  type PlatformQuotaScheduleRule,
   type TargetUserConfigPayload,
   type UpstreamBalanceUser,
+  type UpstreamBalanceUsersPage,
 } from '@/api/balanceMgmt'
 import {
   buildPlatformQuotaPatchPayload,
+  COMMON_TIMEZONES,
   computeBatchProgressPercent,
   detectBrowserTimezone,
   formatBalanceModeLabel,
@@ -790,7 +946,14 @@ import {
 } from '@/utils/balanceMgmt'
 
 const activeTab = ref('schedules')
-const users = ref<UpstreamBalanceUser[]>([])
+const usersPage = ref<UpstreamBalanceUsersPage>({
+  items: [],
+  total: 0,
+  page: 1,
+  page_size: 10,
+  pages: 0,
+  allowed_platforms: [],
+})
 const allowedPlatforms = ref<string[]>([])
 const loadingUsers = ref(false)
 
@@ -841,22 +1004,79 @@ const selectedPatchPlatforms = ref<string[]>([])
 const quotaPatchRows = ref<PlatformQuotaFormRow[]>([])
 const quotaSetTarget = ref<TargetUserConfigPayload>(defaultTargetConfig())
 const submittingQuotaSet = ref(false)
+const quotaScheduleRule = ref<PlatformQuotaScheduleRule | null>(null)
+const quotaScheduleHydrated = ref(false)
+const savingQuotaSchedule = ref(false)
+const runningQuotaScheduleNow = ref(false)
+const quotaMaintenanceRunNowReqID = ref(generateClientRequestID('qmaint'))
+const quotaMaintenanceForm = reactive({
+  enabled: false,
+  interval_hours: 1,
+  timezone: detectBrowserTimezone(),
+})
+
+function canonicalQuotaMaintenanceSnapshot(params: {
+  enabled: boolean
+  interval_hours: number
+  timezone: string
+  patches: ReturnType<typeof buildPlatformQuotaPatchPayload>
+  target: TargetUserConfigPayload
+}) {
+  return JSON.stringify({
+    enabled: Boolean(params.enabled),
+    interval_hours: Number(params.interval_hours || 1),
+    timezone: (params.timezone || 'Asia/Shanghai').trim(),
+    patches: [...(params.patches ?? [])].sort((a, b) => a.platform.localeCompare(b.platform)),
+    target: {
+      target_scope: params.target.target_scope || 'all',
+      exclude_admin: Boolean(params.target.exclude_admin),
+      exclude_disabled: Boolean(params.target.exclude_disabled),
+      selected_user_ids: [...(params.target.selected_user_ids ?? [])].sort((a, b) => a - b),
+      excluded_user_ids: [...(params.target.excluded_user_ids ?? [])].sort((a, b) => a - b),
+    },
+  })
+}
+
+const hasSavedQuotaMaintenancePatches = computed(() =>
+  (quotaScheduleRule.value?.patches ?? []).some(
+    (p) => p.daily?.op === 'set' || p.weekly?.op === 'set' || p.monthly?.op === 'set',
+  ),
+)
+
+const quotaMaintenanceDirty = computed(() => {
+  const saved = quotaScheduleRule.value
+  if (!saved || !saved.created_at) {
+    return quotaMaintenanceForm.enabled
+  }
+  const currentSnap = canonicalQuotaMaintenanceSnapshot({
+    enabled: quotaMaintenanceForm.enabled,
+    interval_hours: quotaMaintenanceForm.interval_hours,
+    timezone: quotaMaintenanceForm.timezone,
+    patches: buildPlatformQuotaPatchPayload(quotaPatchRows.value),
+    target: quotaSetTarget.value,
+  })
+  const savedSnap = canonicalQuotaMaintenanceSnapshot({
+    enabled: saved.enabled,
+    interval_hours: saved.interval_hours,
+    timezone: saved.timezone,
+    patches: saved.patches ?? [],
+    target: saved,
+  })
+  return currentSnap !== savedSnap
+})
+
+function formatQuotaScheduleRuleScope(rule: PlatformQuotaScheduleRule): string {
+  const platforms = (rule.patches ?? []).map((p) => platformDisplayName(p.platform)).join('、') || '未配置平台'
+  const scope = rule.target_scope === 'selected' ? `指定 ${rule.selected_user_ids?.length ?? 0} 人` : '全量用户'
+  return `${platforms} · ${scope} · 每 ${rule.interval_hours} 小时`
+}
 
 const quotaResetPlatforms = ref<string[]>([])
 const quotaResetTarget = ref<TargetUserConfigPayload>(defaultTargetConfig())
 const submittingQuotaReset = ref(false)
 
 const userSearch = ref('')
-const filteredUsers = computed(() => {
-  const kw = userSearch.value.trim().toLowerCase()
-  if (!kw) return users.value
-  return users.value.filter(
-    (u) =>
-      u.email.toLowerCase().includes(kw) ||
-      u.username.toLowerCase().includes(kw) ||
-      String(u.id) === kw,
-  )
-})
+let usersListReqSeq = 0
 
 const quotaBatchesPage = ref<PaginatedResult<PlatformQuotaBatch>>({ items: [], total: 0, page: 1, page_size: 10, pages: 0 })
 const quotaDetailDialogVisible = ref(false)
@@ -867,8 +1087,30 @@ const loadingQuotaDetails = ref(false)
 // Async tracking & duplicate submission prevention
 const trackedBalanceRun = ref<BalanceOperationRun | null>(null)
 const trackedQuotaBatch = ref<PlatformQuotaBatch | null>(null)
+const cardQuotaSetBatch = ref<PlatformQuotaBatch | null>(null)
+const cardQuotaResetBatch = ref<PlatformQuotaBatch | null>(null)
 const hasActiveBalanceRun = computed(() => isAsyncActiveStatus(trackedBalanceRun.value?.status))
 const hasActiveQuotaBatch = computed(() => isAsyncActiveStatus(trackedQuotaBatch.value?.status))
+
+function syncCardQuotaBatch(batch: PlatformQuotaBatch) {
+  if (batch.action_type === 'set_limits') {
+    cardQuotaSetBatch.value = batch
+  } else if (batch.action_type === 'reset_windows') {
+    cardQuotaResetBatch.value = batch
+  }
+}
+
+function syncTrackedQuotaCardsFromItems(items: PlatformQuotaBatch[]) {
+  for (const item of items) {
+    if (
+      isAsyncActiveStatus(item.status) ||
+      cardQuotaSetBatch.value?.id === item.id ||
+      cardQuotaResetBatch.value?.id === item.id
+    ) {
+      syncCardQuotaBatch(item)
+    }
+  }
+}
 const adhocClientRequestID = ref('')
 const quotaSetClientRequestID = ref(generateClientRequestID('qset'))
 const quotaResetClientRequestID = ref(generateClientRequestID('qreset'))
@@ -951,23 +1193,40 @@ function defaultTargetConfig(): TargetUserConfigPayload {
   }
 }
 
-async function loadUsers() {
+async function loadUsers(page = usersPage.value.page || 1) {
+  const seq = ++usersListReqSeq
   loadingUsers.value = true
   try {
-    const res = await listBalanceMgmtUsers()
-    users.value = res.users ?? []
+    const res = await listBalanceMgmtUsers({
+      page,
+      page_size: usersPage.value.page_size || 10,
+      search: userSearch.value.trim() || undefined,
+    })
+    if (seq !== usersListReqSeq) {
+      return
+    }
+    usersPage.value = res
     allowedPlatforms.value = res.allowed_platforms ?? []
     if (inspectedUser.value) {
-      const updated = users.value.find((u) => u.id === inspectedUser.value?.id)
+      const updated = res.items.find((u) => u.id === inspectedUser.value?.id)
       if (updated) {
         inspectedUser.value = updated
       }
     }
   } catch (err: any) {
-    ElMessage.error(err?.message || '加载用户列表失败')
+    if (seq === usersListReqSeq) {
+      ElMessage.error(err?.message || '加载用户列表失败')
+    }
   } finally {
-    loadingUsers.value = false
+    if (seq === usersListReqSeq) {
+      loadingUsers.value = false
+    }
   }
+}
+
+function onUsersPageSizeChange(size: number) {
+  usersPage.value.page_size = size
+  void loadUsers(1)
 }
 
 async function loadSchedules() {
@@ -1014,6 +1273,7 @@ async function loadQuotaBatches(page = 1) {
       return
     }
     quotaBatchesPage.value = res
+    syncTrackedQuotaCardsFromItems(res.items)
     if (!hasActiveQuotaBatch.value) {
       const active = res.items.find((item) => isAsyncActiveStatus(item.status))
       if (active) {
@@ -1047,6 +1307,7 @@ async function discoverActiveBalanceRun() {
 async function discoverActiveQuotaBatch() {
   try {
     const res = await listPlatformQuotaBatches({ page: 1, page_size: 10 })
+    syncTrackedQuotaCardsFromItems(res.items)
     const active = res.items.find((item) => isAsyncActiveStatus(item.status))
     if (active) {
       trackedQuotaBatch.value = active
@@ -1120,7 +1381,29 @@ async function pollQuotaBatchTick() {
   if (!runningBatch || !isAsyncActiveStatus(runningBatch.status)) {
     return
   }
-  const freshBatch = await getPlatformQuotaBatch(runningBatch.id)
+  let freshBatch: PlatformQuotaBatch
+  try {
+    freshBatch = await getPlatformQuotaBatch(runningBatch.id)
+  } catch (err: any) {
+    if (err?.status === 404) {
+      trackedQuotaBatch.value = null
+      if (cardQuotaSetBatch.value?.id === runningBatch.id) {
+        cardQuotaSetBatch.value = null
+      }
+      if (quotaDetailDialogVisible.value && activeQuotaBatch.value?.id === runningBatch.id) {
+        quotaDetailDialogVisible.value = false
+      }
+      ElMessage.info('定时限额补全检查完成：匹配用户均已有配置，已自动跳过')
+      await Promise.all([
+        loadQuotaScheduleRule(),
+        loadQuotaBatches(quotaBatchesPage.value.page || 1),
+        loadAuditLogs(auditFilter.page || 1),
+      ])
+      return
+    }
+    throw err
+  }
+  syncCardQuotaBatch(freshBatch)
   if (quotaDetailDialogVisible.value && activeQuotaBatch.value?.id === freshBatch.id) {
     const detailSeq = ++quotaDetailsReqSeq
     activeQuotaBatch.value = freshBatch
@@ -1135,11 +1418,17 @@ async function pollQuotaBatchTick() {
     return
   }
   trackedQuotaBatch.value = null
-  notifyBatchOutcome(freshBatch, freshBatch.action_type === 'set_limits' ? '平台限额设置' : '平台限额重置')
+  notifyBatchOutcome(
+    freshBatch,
+    freshBatch.action_type === 'set_limits' ? (freshBatch.fill_missing ? '平台限额补全' : '平台限额设置') : '平台限额重置',
+  )
   const tasks: Promise<unknown>[] = [
     loadQuotaBatches(quotaBatchesPage.value.page || 1),
     loadAuditLogs(auditFilter.page || 1),
   ]
+  if (freshBatch.action_type === 'set_limits') {
+    tasks.push(loadQuotaScheduleRule())
+  }
   if (userQuotaDrawerVisible.value && inspectedUser.value) {
     tasks.push(reloadInspectedUserQuotas())
   }
@@ -1178,6 +1467,7 @@ function startTrackingBalanceRun(run: BalanceOperationRun, label: string) {
 }
 
 function startTrackingQuotaBatch(batch: PlatformQuotaBatch, label: string) {
+  syncCardQuotaBatch(batch)
   if (!isAsyncActiveStatus(batch.status)) {
     notifyBatchOutcome(batch, label)
     void Promise.all([loadQuotaBatches(1), loadAuditLogs(auditFilter.page || 1)])
@@ -1474,6 +1764,98 @@ function syncQuotaFormRows() {
   })
 }
 
+async function loadQuotaScheduleRule() {
+  try {
+    const rule = await getPlatformQuotaScheduleRule()
+    quotaScheduleRule.value = rule
+    if (!quotaScheduleHydrated.value) {
+      quotaScheduleHydrated.value = true
+      quotaMaintenanceForm.enabled = Boolean(rule.enabled)
+      quotaMaintenanceForm.interval_hours = rule.interval_hours || 1
+      quotaMaintenanceForm.timezone = rule.timezone || detectBrowserTimezone()
+      if ((rule.patches ?? []).length > 0 && selectedPatchPlatforms.value.length === 0) {
+        selectedPatchPlatforms.value = rule.patches.map((p) => p.platform)
+        quotaPatchRows.value = rule.patches.map((p) => ({
+          platform: p.platform,
+          dailyOp: p.daily?.op === 'clear' ? 'unchanged' : (p.daily?.op ?? 'unchanged'),
+          dailyValue: p.daily?.value ?? 10,
+          weeklyOp: p.weekly?.op === 'clear' ? 'unchanged' : (p.weekly?.op ?? 'unchanged'),
+          weeklyValue: p.weekly?.value ?? 50,
+          monthlyOp: p.monthly?.op === 'clear' ? 'unchanged' : (p.monthly?.op ?? 'unchanged'),
+          monthlyValue: p.monthly?.value ?? 200,
+        }))
+        quotaSetTarget.value = {
+          target_scope: rule.target_scope || 'all',
+          exclude_admin: rule.exclude_admin ?? true,
+          exclude_disabled: rule.exclude_disabled ?? true,
+          selected_user_ids: [...(rule.selected_user_ids ?? [])],
+          excluded_user_ids: [...(rule.excluded_user_ids ?? [])],
+        }
+      }
+    }
+  } catch {
+    // Non-blocking: card can still be used manually
+  }
+}
+
+async function saveQuotaMaintenanceRule() {
+  const patches = buildPlatformQuotaPatchPayload(quotaPatchRows.value)
+  const hasClear = quotaPatchRows.value.some(
+    (r) => r.dailyOp === 'clear' || r.weeklyOp === 'clear' || r.monthlyOp === 'clear',
+  )
+  if (hasClear) {
+    ElMessage.warning('定时补全维护仅支持“设为金额”或“不修改”，不支持“清空不限”')
+    return
+  }
+  const hasSet = quotaPatchRows.value.some(
+    (r) => r.dailyOp === 'set' || r.weeklyOp === 'set' || r.monthlyOp === 'set',
+  )
+  if (quotaMaintenanceForm.enabled && (!quotaPatchRows.value.length || !hasSet)) {
+    ElMessage.warning('开启定时维护前，请先选择至少一个平台并设定至少一个维度金额')
+    return
+  }
+  if (quotaSetTarget.value.target_scope === 'selected' && quotaSetTarget.value.selected_user_ids.length === 0) {
+    ElMessage.warning('目标范围为“指定用户”时请至少勾选一位用户')
+    return
+  }
+
+  savingQuotaSchedule.value = true
+  try {
+    const saved = await savePlatformQuotaScheduleRule({
+      enabled: quotaMaintenanceForm.enabled,
+      interval_hours: Math.max(1, Math.min(168, Number(quotaMaintenanceForm.interval_hours) || 1)),
+      timezone: quotaMaintenanceForm.timezone || detectBrowserTimezone(),
+      patches,
+      ...quotaSetTarget.value,
+    })
+    quotaScheduleRule.value = saved
+    quotaMaintenanceForm.enabled = Boolean(saved.enabled)
+    quotaMaintenanceForm.interval_hours = saved.interval_hours || 1
+    quotaMaintenanceForm.timezone = saved.timezone
+    ElMessage.success(saved.enabled ? '定时限额补全配置已保存并启用' : '定时限额补全配置已保存（未启用）')
+    await loadAuditLogs(auditFilter.page || 1)
+  } catch (err: any) {
+    ElMessage.error(err?.message || '保存定时维护配置失败')
+  } finally {
+    savingQuotaSchedule.value = false
+  }
+}
+
+async function triggerQuotaMaintenanceNow() {
+  runningQuotaScheduleNow.value = true
+  try {
+    const batch = await runPlatformQuotaScheduleRuleNow({
+      client_request_id: quotaMaintenanceRunNowReqID.value,
+    })
+    quotaMaintenanceRunNowReqID.value = generateClientRequestID('qmaint')
+    startTrackingQuotaBatch(batch, '平台限额补全检查')
+  } catch (err: any) {
+    showAsyncConflictOrError(err, '触发补全失败')
+  } finally {
+    runningQuotaScheduleNow.value = false
+  }
+}
+
 async function submitBatchSetQuotas() {
   if (quotaPatchRows.value.length === 0) {
     ElMessage.warning('请至少选择一个目标平台')
@@ -1671,7 +2053,14 @@ function prettyJSON(raw: string): string {
 }
 
 onMounted(() => {
-  void Promise.all([loadUsers(), loadSchedules(), loadRuns(1), loadQuotaBatches(1), loadAuditLogs(1)])
+  void Promise.all([
+    loadUsers(1),
+    loadSchedules(),
+    loadRuns(1),
+    loadQuotaScheduleRule(),
+    loadQuotaBatches(1),
+    loadAuditLogs(1),
+  ])
 })
 
 onBeforeUnmount(() => {
@@ -1845,5 +2234,68 @@ onBeforeUnmount(() => {
   font-size: 12px;
   overflow: auto;
   max-height: 220px;
+}
+
+.maintenance-box {
+  margin-top: 8px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid #dbeafe;
+  background: #f8fafc;
+}
+
+.maintenance-box__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.maintenance-box__title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #1e3a8a;
+}
+
+.maintenance-box__desc {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.maintenance-box__controls {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.maintenance-box__field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: #374151;
+}
+
+.maintenance-box__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.maintenance-box__status {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed #cbd5e1;
+  font-size: 12px;
+  line-height: 1.6;
 }
 </style>

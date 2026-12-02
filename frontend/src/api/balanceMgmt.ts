@@ -137,6 +137,8 @@ export interface PlatformQuotaBatch {
   id: number
   batch_key: string
   client_request_id?: string
+  trigger_type?: 'manual' | 'scheduled'
+  fill_missing?: boolean
   action_type: 'set_limits' | 'reset_windows'
   request_json: string
   operator_upstream_user_id: number
@@ -150,6 +152,28 @@ export interface PlatformQuotaBatch {
   error_message: string
   created_at: string
   completed_at?: string | null
+}
+
+export interface PlatformQuotaScheduleRule extends TargetUserConfigPayload {
+  id: number
+  enabled: boolean
+  patches: PlatformQuotaPatchPayload[]
+  interval_hours: number
+  timezone: string
+  next_run_at?: string | null
+  last_run_at?: string | null
+  last_run_status: string
+  last_run_summary: string
+  updated_by_upstream_user_id: number
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+export interface PlatformQuotaScheduleRuleInput extends TargetUserConfigPayload {
+  enabled: boolean
+  patches: PlatformQuotaPatchPayload[]
+  interval_hours: number
+  timezone: string
 }
 
 export interface PlatformQuotaBatchDetail {
@@ -255,10 +279,25 @@ export interface PaginatedResult<T> {
   pages: number
 }
 
-export function listBalanceMgmtUsers() {
-  return request<{ users: UpstreamBalanceUser[]; allowed_platforms: string[] }>({
+export interface UpstreamBalanceUsersPage extends PaginatedResult<UpstreamBalanceUser> {
+  allowed_platforms: string[]
+}
+
+export function listBalanceMgmtUsers(params?: {
+  page?: number
+  page_size?: number
+  search?: string
+  ids?: number[]
+}) {
+  const query: Record<string, string | number> = {}
+  if (params?.page) query.page = params.page
+  if (params?.page_size) query.page_size = params.page_size
+  if (params?.search?.trim()) query.search = params.search.trim()
+  if (params?.ids && params.ids.length > 0) query.ids = params.ids.join(',')
+  return request<UpstreamBalanceUsersPage>({
     method: 'GET',
     url: '/admin/balance-mgmt/users',
+    params: query,
   })
 }
 
@@ -368,7 +407,7 @@ export function retryFailedBalanceOperationRun(runID: number, payload?: { client
 }
 
 export function batchSetPlatformQuotas(
-  payload: { patches: PlatformQuotaPatchPayload[]; client_request_id?: string; sync?: boolean } & TargetUserConfigPayload,
+  payload: { patches: PlatformQuotaPatchPayload[]; client_request_id?: string; sync?: boolean; fill_missing?: boolean } & TargetUserConfigPayload,
 ) {
   return request<PlatformQuotaBatch>({
     method: 'POST',
@@ -387,11 +426,40 @@ export function batchResetPlatformQuotas(
   })
 }
 
-export function listPlatformQuotaBatches(params: { action_type?: string; status?: string; page?: number; page_size?: number }) {
+export function listPlatformQuotaBatches(params: {
+  action_type?: string
+  trigger_type?: string
+  status?: string
+  page?: number
+  page_size?: number
+}) {
   return request<PaginatedResult<PlatformQuotaBatch>>({
     method: 'GET',
     url: '/admin/platform-quotas/batches',
     params,
+  })
+}
+
+export function getPlatformQuotaScheduleRule() {
+  return request<PlatformQuotaScheduleRule>({
+    method: 'GET',
+    url: '/admin/platform-quotas/schedule-rule',
+  })
+}
+
+export function savePlatformQuotaScheduleRule(payload: PlatformQuotaScheduleRuleInput) {
+  return request<PlatformQuotaScheduleRule>({
+    method: 'PUT',
+    url: '/admin/platform-quotas/schedule-rule',
+    data: payload,
+  })
+}
+
+export function runPlatformQuotaScheduleRuleNow(payload?: { client_request_id?: string }) {
+  return request<PlatformQuotaBatch>({
+    method: 'POST',
+    url: '/admin/platform-quotas/schedule-rule/run-now',
+    data: payload ?? {},
   })
 }
 

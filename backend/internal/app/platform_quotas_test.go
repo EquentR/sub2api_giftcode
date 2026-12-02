@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -374,4 +375,224 @@ func TestPlatformQuotasAsyncQueueConflictProgressAndSyncMode(t *testing.T) {
 	afterCancel, err := cancelSvc.GetPlatformQuotaBatch(ctx, canceledBatch.ID)
 	require.NoError(t, err)
 	require.Equal(t, models.BalanceRunStatusFailed, afterCancel.Status)
+}
+
+func TestMergePlatformQuotasFillMissingMode(t *testing.T) {
+	existing := []sub2api.PlatformQuota{
+		{
+			Platform:      "openai",
+			DailyLimitUSD: ptrFloat(50),
+			WeeklyLimitUSD: nil,
+		},
+		{
+			Platform:        "anthropic",
+			DailyLimitUSD:   ptrFloat(15),
+			WeeklyLimitUSD:  ptrFloat(60),
+			MonthlyLimitUSD: ptrFloat(200),
+		},
+	}
+	patches := []PlatformQuotaPatch{
+		{
+			Platform: "openai",
+			Daily:    PlatformLimitDimension{Op: models.QuotaOpSet, Value: ptrFloat(20)},
+			Weekly:   PlatformLimitDimension{Op: models.QuotaOpSet, Value: ptrFloat(100)},
+			Monthly:  PlatformLimitDimension{Op: models.QuotaOpUnchanged},
+		},
+		{
+			Platform: "anthropic",
+			Daily:    PlatformLimitDimension{Op: models.QuotaOpSet, Value: ptrFloat(10)},
+			Weekly:   PlatformLimitDimension{Op: models.QuotaOpUnchanged},
+			Monthly:  PlatformLimitDimension{Op: models.QuotaOpClear},
+		},
+		{
+			Platform: "gemini",
+			Daily:    PlatformLimitDimension{Op: models.QuotaOpSet, Value: ptrFloat(30)},
+			Weekly:   PlatformLimitDimension{Op: models.QuotaOpUnchanged},
+			Monthly:  PlatformLimitDimension{Op: models.QuotaOpUnchanged},
+		},
+	}
+
+	merged, changed := mergePlatformQuotasWithMode(existing, patches, true)
+	require.True(t, changed)
+	require.Len(t, merged, 3)
+
+	// OpenAI kept custom daily=50, filled missing weekly=100
+	require.Equal(t, "openai", merged[0].Platform)
+	require.Equal(t, 50.0, *merged[0].DailyLimitUSD)
+	require.Equal(t, 100.0, *merged[0].WeeklyLimitUSD)
+	require.Nil(t, merged[0].MonthlyLimitUSD)
+
+	// Anthropic preserved all existing values and ignored Clear op
+	require.Equal(t, "anthropic", merged[1].Platform)
+	require.Equal(t, 15.0, *merged[1].DailyLimitUSD)
+	require.Equal(t, 60.0, *merged[1].WeeklyLimitUSD)
+	require.Equal(t, 200.0, *merged[1].MonthlyLimitUSD)
+
+	// Gemini newly added with daily=30
+	require.Equal(t, "gemini", merged[2].Platform)
+	require.Equal(t, 30.0, *merged[2].DailyLimitUSD)
+
+	// Running fill-missing when everything is already populated yields changed == false
+	alreadyPopulated := []sub2api.PlatformQuota{
+		{Platform: "openai", DailyLimitUSD: ptrFloat(50), WeeklyLimitUSD: ptrFloat(100)},
+		{Platform: "anthropic", DailyLimitUSD: ptrFloat(15), WeeklyLimitUSD: ptrFloat(60), MonthlyLimitUSD: ptrFloat(200)},
+		{Platform: "gemini", DailyLimitUSD: ptrFloat(30)},
+	}
+	_, changedAgain := mergePlatformQuotasWithMode(alreadyPopulated, patches, true)
+	require.False(t, changedAgain)
+}
+
+func TestPlatformQuotaHourlyMaintenanceSchedulerFillAndPrune(t *testing.T) {
+	store, err := db.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+	require.NoError(t, store.Migrate(ctx))
+
+	var putMu sync.Mutex
+	putCounts := make(map[int64]int)
+	mock := &mockQuotaSub2API{
+		users: []sub2api.User{
+			{ID: 1, Email: "admin@example.com", Username: "admin", Role: "admin", Status: "active"},
+			{ID: 2, Email: "alice@example.com", Username: "alice", Role: "user", Status: "active"},
+			{ID: 3, Email: "bob@example.com", Username: "bob", Role: "user", Status: "active"},
+		},
+		quotas: map[int64][]sub2api.PlatformQuota{
+			// Alice already has custom openai daily=80 & weekly=400 -> must NOT be overwritten or PUT
+			2: {{Platform: "openai", DailyLimitUSD: ptrFloat(80), WeeklyLimitUSD: ptrFloat(400)}},
+		},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/platform-quotas") {
+			var id int64
+			_, _ = fmt.Sscanf(r.URL.Path, "/api/v1/admin/users/%d/platform-quotas", &id)
+			putMu.Lock()
+			putCounts[id]++
+			putMu.Unlock()
+		}
+		mock.handler().ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	svc := New(nil, store, sub2api.NewClient(srv.URL, "admin-key"), nil)
+	nowClock := time.Date(2026, 12, 2, 5, 25, 0, 0, time.UTC) // 13:25 Asia/Shanghai
+	svc.nowFunc = func() time.Time { return nowClock }
+
+	admin := &SessionUser{User: sub2api.User{ID: 1, Email: "admin@example.com", Role: "admin"}, IsAdmin: true}
+
+	// 1. Validation rejects clear op and out-of-range interval
+	_, err = svc.SavePlatformQuotaScheduleRule(ctx, admin, PlatformQuotaScheduleRuleInput{
+		Enabled:       true,
+		IntervalHours: 1,
+		Timezone:      "Asia/Shanghai",
+		TargetScope:   models.TargetScopeAll,
+		Patches: []PlatformQuotaPatch{
+			{Platform: "openai", Daily: PlatformLimitDimension{Op: models.QuotaOpClear}},
+		},
+	})
+	require.True(t, errors.Is(err, ErrBadRequest))
+
+	// 2. Save hourly maintenance rule: every 2 hours, fill openai daily=20, weekly=100
+	saved, err := svc.SavePlatformQuotaScheduleRule(ctx, admin, PlatformQuotaScheduleRuleInput{
+		Enabled:         true,
+		IntervalHours:   2,
+		Timezone:        "Asia/Shanghai",
+		TargetScope:     models.TargetScopeAll,
+		ExcludeAdmin:    true,
+		ExcludeDisabled: true,
+		Patches: []PlatformQuotaPatch{
+			{
+				Platform: "openai",
+				Daily:    PlatformLimitDimension{Op: models.QuotaOpSet, Value: ptrFloat(20)},
+				Weekly:   PlatformLimitDimension{Op: models.QuotaOpSet, Value: ptrFloat(100)},
+				Monthly:  PlatformLimitDimension{Op: models.QuotaOpUnchanged},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.True(t, saved.Enabled)
+	require.NotNil(t, saved.NextRunAt)
+	// Next hourly occurrence for top-of-hour 05:00 + 2h = 07:00 UTC (15:00 Asia/Shanghai)
+	expectedSlot1 := time.Date(2026, 12, 2, 7, 0, 0, 0, time.UTC)
+	require.True(t, saved.NextRunAt.Equal(expectedSlot1), "expected %s got %s", expectedSlot1, saved.NextRunAt)
+
+	// Before due slot -> enqueues nothing
+	require.NoError(t, svc.EnqueueDuePlatformQuotaSchedule(ctx))
+	batchesPage, err := svc.ListPlatformQuotaBatches(ctx, PlatformQuotaBatchesFilter{Page: 1, PageSize: 10})
+	require.NoError(t, err)
+	require.Equal(t, int64(0), batchesPage.Total)
+
+	// 3. Advance clock to 07:00 UTC -> enqueue + execute fills ONLY Bob (user 3), leaves Alice untouched
+	nowClock = expectedSlot1
+	require.NoError(t, svc.EnqueueDuePlatformQuotaSchedule(ctx))
+	require.NoError(t, svc.ProcessPendingPlatformQuotaBatches(ctx))
+
+	batchesPage, err = svc.ListPlatformQuotaBatches(ctx, PlatformQuotaBatchesFilter{Page: 1, PageSize: 10})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), batchesPage.Total)
+	b1 := batchesPage.Items[0]
+	require.Equal(t, models.QuotaBatchTriggerScheduled, b1.TriggerType)
+	require.True(t, b1.FillMissing)
+	require.Equal(t, models.BalanceRunStatusCompleted, b1.Status)
+	require.Equal(t, 2, b1.MatchedUsers)
+	require.Equal(t, 1, b1.SucceededUsers)
+	require.Equal(t, 1, b1.SkippedUsers)
+	require.Equal(t, 0, b1.FailedUsers)
+
+	putMu.Lock()
+	require.Equal(t, 0, putCounts[2], "Alice had all target quotas and must not be PUT")
+	require.Equal(t, 1, putCounts[3], "Bob should be filled once")
+	putMu.Unlock()
+
+	mock.mu.Lock()
+	require.Equal(t, 80.0, *mock.quotas[2][0].DailyLimitUSD)
+	require.Equal(t, 20.0, *mock.quotas[3][0].DailyLimitUSD)
+	require.Equal(t, 100.0, *mock.quotas[3][0].WeeklyLimitUSD)
+	mock.mu.Unlock()
+
+	afterSlot1Rule, err := svc.GetPlatformQuotaScheduleRule(ctx)
+	require.NoError(t, err)
+	require.Equal(t, models.BalanceRunStatusCompleted, afterSlot1Rule.LastRunStatus)
+	expectedSlot2 := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	require.NotNil(t, afterSlot1Rule.NextRunAt)
+	require.True(t, afterSlot1Rule.NextRunAt.Equal(expectedSlot2))
+
+	// 4. Advance clock to 09:00 UTC when ALL users already have quotas -> pruned (no batch row left)
+	nowClock = expectedSlot2
+	require.NoError(t, svc.EnqueueDuePlatformQuotaSchedule(ctx))
+	require.NoError(t, svc.ProcessPendingPlatformQuotaBatches(ctx))
+
+	batchesAfterPrune, err := svc.ListPlatformQuotaBatches(ctx, PlatformQuotaBatchesFilter{Page: 1, PageSize: 10})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), batchesAfterPrune.Total, "all-skipped scheduled run must not leave a redundant batch record")
+
+	afterSlot2Rule, err := svc.GetPlatformQuotaScheduleRule(ctx)
+	require.NoError(t, err)
+	require.Equal(t, models.QuotaScheduleStatusSkippedAll, afterSlot2Rule.LastRunStatus)
+	require.Contains(t, afterSlot2Rule.LastRunSummary, "跳过2")
+	expectedSlot3 := time.Date(2026, 12, 2, 11, 0, 0, 0, time.UTC)
+	require.NotNil(t, afterSlot2Rule.NextRunAt)
+	require.True(t, afterSlot2Rule.NextRunAt.Equal(expectedSlot3))
+
+	// 5. New user Dave joins later -> next due slot detects missing quota and fills ONLY Dave
+	mock.mu.Lock()
+	mock.users = append(mock.users, sub2api.User{ID: 4, Email: "dave@example.com", Username: "dave", Role: "user", Status: "active"})
+	mock.mu.Unlock()
+
+	nowClock = expectedSlot3
+	require.NoError(t, svc.EnqueueDuePlatformQuotaSchedule(ctx))
+	require.NoError(t, svc.ProcessPendingPlatformQuotaBatches(ctx))
+
+	batchesAfterDave, err := svc.ListPlatformQuotaBatches(ctx, PlatformQuotaBatchesFilter{Page: 1, PageSize: 10})
+	require.NoError(t, err)
+	require.Equal(t, int64(2), batchesAfterDave.Total)
+	b3 := batchesAfterDave.Items[0]
+	require.Equal(t, 3, b3.MatchedUsers)
+	require.Equal(t, 1, b3.SucceededUsers)
+	require.Equal(t, 2, b3.SkippedUsers)
+	mock.mu.Lock()
+	require.Len(t, mock.quotas[4], 1)
+	require.Equal(t, 20.0, *mock.quotas[4][0].DailyLimitUSD)
+	require.Equal(t, 100.0, *mock.quotas[4][0].WeeklyLimitUSD)
+	mock.mu.Unlock()
 }
