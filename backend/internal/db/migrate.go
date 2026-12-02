@@ -522,9 +522,14 @@ CREATE INDEX IF NOT EXISTS idx_balance_schedule_rules_enabled_next
 CREATE TABLE IF NOT EXISTS balance_operation_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   run_key TEXT NOT NULL UNIQUE,
+  client_request_id TEXT NOT NULL DEFAULT '',
+  retry_client_request_id TEXT NOT NULL DEFAULT '',
+  request_digest TEXT NOT NULL DEFAULT '',
+  client_ip TEXT NOT NULL DEFAULT '',
   rule_id INTEGER NULL,
   rule_name_snapshot TEXT NOT NULL DEFAULT '',
   trigger_type TEXT NOT NULL CHECK (trigger_type IN ('scheduled', 'manual_rule', 'manual_adhoc')),
+  pending_action TEXT NOT NULL DEFAULT 'execute' CHECK (pending_action IN ('execute', 'retry_failed')),
   mode TEXT NOT NULL CHECK (mode IN ('reset_set', 'add', 'reclaim_zero')),
   amount REAL NOT NULL DEFAULT 0,
   note TEXT NOT NULL DEFAULT '',
@@ -533,7 +538,7 @@ CREATE TABLE IF NOT EXISTS balance_operation_runs (
   target_config_json TEXT NOT NULL DEFAULT '{}',
   operator_upstream_user_id INTEGER NOT NULL DEFAULT 0,
   operator_email TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'completed_with_failures', 'failed', 'skipped_missed')),
+  status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'completed', 'completed_with_failures', 'failed', 'skipped_missed')),
   total_users INTEGER NOT NULL DEFAULT 0,
   matched_users INTEGER NOT NULL DEFAULT 0,
   succeeded_users INTEGER NOT NULL DEFAULT 0,
@@ -584,11 +589,14 @@ CREATE INDEX IF NOT EXISTS idx_balance_operation_run_details_run
 CREATE TABLE IF NOT EXISTS platform_quota_batches (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   batch_key TEXT NOT NULL UNIQUE,
+  client_request_id TEXT NOT NULL DEFAULT '',
+  request_digest TEXT NOT NULL DEFAULT '',
+  client_ip TEXT NOT NULL DEFAULT '',
   action_type TEXT NOT NULL CHECK (action_type IN ('set_limits', 'reset_windows')),
   request_json TEXT NOT NULL DEFAULT '{}',
   operator_upstream_user_id INTEGER NOT NULL DEFAULT 0,
   operator_email TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'completed_with_failures', 'failed')),
+  status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'completed', 'completed_with_failures', 'failed')),
   total_users INTEGER NOT NULL DEFAULT 0,
   matched_users INTEGER NOT NULL DEFAULT 0,
   succeeded_users INTEGER NOT NULL DEFAULT 0,
@@ -775,6 +783,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return err
 	}
 	if err := s.migrateAuxSchedulerLegacyLanes(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureBalanceMgmtAsyncColumnsAndStatus(ctx); err != nil {
 		return err
 	}
 	return s.backfillDirectChargeRedeemCodes(ctx)
@@ -1582,6 +1593,224 @@ WHERE id = ? AND lanes_json = '[]'
 		}
 	}
 	return nil
+}
+
+func (s *Store) ensureBalanceMgmtAsyncColumnsAndStatus(ctx context.Context) error {
+	if err := s.ensureColumns(ctx, "balance_operation_runs", map[string]string{
+		"client_request_id":       "TEXT NOT NULL DEFAULT ''",
+		"retry_client_request_id": "TEXT NOT NULL DEFAULT ''",
+		"request_digest":          "TEXT NOT NULL DEFAULT ''",
+		"client_ip":               "TEXT NOT NULL DEFAULT ''",
+		"pending_action":          "TEXT NOT NULL DEFAULT 'execute'",
+	}); err != nil {
+		return err
+	}
+	if err := s.ensureColumns(ctx, "platform_quota_batches", map[string]string{
+		"client_request_id": "TEXT NOT NULL DEFAULT ''",
+		"request_digest":    "TEXT NOT NULL DEFAULT ''",
+		"client_ip":         "TEXT NOT NULL DEFAULT ''",
+	}); err != nil {
+		return err
+	}
+
+	var runsSQL string
+	if err := s.DB.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'balance_operation_runs'`).Scan(&runsSQL); err != nil {
+		return err
+	}
+	if !strings.Contains(runsSQL, "'pending'") || !strings.Contains(runsSQL, "'retry_failed'") || !strings.Contains(runsSQL, "retry_client_request_id") || !strings.Contains(runsSQL, "request_digest") {
+		if err := s.rebuildBalanceOperationRunsTable(ctx); err != nil {
+			return err
+		}
+	}
+
+	var batchesSQL string
+	if err := s.DB.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'platform_quota_batches'`).Scan(&batchesSQL); err != nil {
+		return err
+	}
+	if !strings.Contains(batchesSQL, "'pending'") || !strings.Contains(batchesSQL, "request_digest") {
+		if err := s.rebuildPlatformQuotaBatchesTable(ctx); err != nil {
+			return err
+		}
+	}
+
+	for _, idxSQL := range []string{
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_balance_runs_client_req ON balance_operation_runs(client_request_id) WHERE client_request_id <> ''`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_balance_runs_retry_client_req ON balance_operation_runs(retry_client_request_id) WHERE retry_client_request_id <> ''`,
+		`CREATE INDEX IF NOT EXISTS idx_balance_runs_status_created ON balance_operation_runs(status, created_at ASC, id ASC)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_quota_batches_client_req ON platform_quota_batches(client_request_id) WHERE client_request_id <> ''`,
+		`CREATE INDEX IF NOT EXISTS idx_platform_quota_batches_status_created ON platform_quota_batches(status, created_at ASC, id ASC)`,
+	} {
+		if _, err := s.DB.ExecContext(ctx, idxSQL); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) rebuildBalanceOperationRunsTable(ctx context.Context) error {
+	return s.withForeignKeysDisabled(ctx, func(conn *sql.Conn) error {
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		for _, stmt := range []string{
+			`DROP INDEX IF EXISTS idx_balance_operation_runs_created`,
+			`DROP INDEX IF EXISTS idx_balance_operation_runs_rule`,
+			`DROP INDEX IF EXISTS idx_balance_runs_client_req`,
+			`DROP INDEX IF EXISTS idx_balance_runs_retry_client_req`,
+			`DROP INDEX IF EXISTS idx_balance_runs_status_created`,
+			`CREATE TABLE balance_operation_runs_new (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_key TEXT NOT NULL UNIQUE,
+  client_request_id TEXT NOT NULL DEFAULT '',
+  retry_client_request_id TEXT NOT NULL DEFAULT '',
+  request_digest TEXT NOT NULL DEFAULT '',
+  client_ip TEXT NOT NULL DEFAULT '',
+  rule_id INTEGER NULL,
+  rule_name_snapshot TEXT NOT NULL DEFAULT '',
+  trigger_type TEXT NOT NULL CHECK (trigger_type IN ('scheduled', 'manual_rule', 'manual_adhoc')),
+  pending_action TEXT NOT NULL DEFAULT 'execute' CHECK (pending_action IN ('execute', 'retry_failed')),
+  mode TEXT NOT NULL CHECK (mode IN ('reset_set', 'add', 'reclaim_zero')),
+  amount REAL NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT '',
+  reset_platform_quotas INTEGER NOT NULL DEFAULT 0,
+  reset_platforms_json TEXT NOT NULL DEFAULT '[]',
+  target_config_json TEXT NOT NULL DEFAULT '{}',
+  operator_upstream_user_id INTEGER NOT NULL DEFAULT 0,
+  operator_email TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'completed', 'completed_with_failures', 'failed', 'skipped_missed')),
+  total_users INTEGER NOT NULL DEFAULT 0,
+  matched_users INTEGER NOT NULL DEFAULT 0,
+  succeeded_users INTEGER NOT NULL DEFAULT 0,
+  failed_users INTEGER NOT NULL DEFAULT 0,
+  skipped_users INTEGER NOT NULL DEFAULT 0,
+  total_reclaimed_amount REAL NOT NULL DEFAULT 0,
+  total_granted_amount REAL NOT NULL DEFAULT 0,
+  error_message TEXT NOT NULL DEFAULT '',
+  scheduled_at TEXT NULL,
+  started_at TEXT NOT NULL,
+  completed_at TEXT NULL,
+  created_at TEXT NOT NULL
+)`,
+			`INSERT INTO balance_operation_runs_new (
+  id, run_key, client_request_id, retry_client_request_id, request_digest, client_ip, rule_id, rule_name_snapshot, trigger_type, pending_action,
+  mode, amount, note, reset_platform_quotas, reset_platforms_json, target_config_json,
+  operator_upstream_user_id, operator_email, status, total_users, matched_users,
+  succeeded_users, failed_users, skipped_users, total_reclaimed_amount, total_granted_amount,
+  error_message, scheduled_at, started_at, completed_at, created_at
+)
+SELECT
+  id, run_key, client_request_id, retry_client_request_id, request_digest, client_ip, rule_id, rule_name_snapshot, trigger_type,
+  CASE WHEN pending_action IN ('execute', 'retry_failed') THEN pending_action ELSE 'execute' END,
+  mode, amount, note, reset_platform_quotas, reset_platforms_json, target_config_json,
+  operator_upstream_user_id, operator_email, status, total_users, matched_users,
+  succeeded_users, failed_users, skipped_users, total_reclaimed_amount, total_granted_amount,
+  error_message, scheduled_at, started_at, completed_at, created_at
+FROM balance_operation_runs`,
+			`DROP TABLE balance_operation_runs`,
+			`ALTER TABLE balance_operation_runs_new RENAME TO balance_operation_runs`,
+			`CREATE INDEX IF NOT EXISTS idx_balance_operation_runs_created ON balance_operation_runs(created_at DESC, id DESC)`,
+			`CREATE INDEX IF NOT EXISTS idx_balance_operation_runs_rule ON balance_operation_runs(rule_id, created_at DESC)`,
+		} {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+		}
+		if err := checkForeignKeysInTx(ctx, tx); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
+func (s *Store) rebuildPlatformQuotaBatchesTable(ctx context.Context) error {
+	return s.withForeignKeysDisabled(ctx, func(conn *sql.Conn) error {
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		for _, stmt := range []string{
+			`DROP INDEX IF EXISTS idx_platform_quota_batches_created`,
+			`DROP INDEX IF EXISTS idx_platform_quota_batches_client_req`,
+			`DROP INDEX IF EXISTS idx_platform_quota_batches_status_created`,
+			`CREATE TABLE platform_quota_batches_new (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  batch_key TEXT NOT NULL UNIQUE,
+  client_request_id TEXT NOT NULL DEFAULT '',
+  request_digest TEXT NOT NULL DEFAULT '',
+  client_ip TEXT NOT NULL DEFAULT '',
+  action_type TEXT NOT NULL CHECK (action_type IN ('set_limits', 'reset_windows')),
+  request_json TEXT NOT NULL DEFAULT '{}',
+  operator_upstream_user_id INTEGER NOT NULL DEFAULT 0,
+  operator_email TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'completed', 'completed_with_failures', 'failed')),
+  total_users INTEGER NOT NULL DEFAULT 0,
+  matched_users INTEGER NOT NULL DEFAULT 0,
+  succeeded_users INTEGER NOT NULL DEFAULT 0,
+  failed_users INTEGER NOT NULL DEFAULT 0,
+  skipped_users INTEGER NOT NULL DEFAULT 0,
+  error_message TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  completed_at TEXT NULL
+)`,
+			`INSERT INTO platform_quota_batches_new (
+  id, batch_key, client_request_id, request_digest, client_ip, action_type, request_json,
+  operator_upstream_user_id, operator_email, status, total_users, matched_users,
+  succeeded_users, failed_users, skipped_users, error_message, created_at, completed_at
+)
+SELECT
+  id, batch_key, client_request_id, request_digest, client_ip, action_type, request_json,
+  operator_upstream_user_id, operator_email, status, total_users, matched_users,
+  succeeded_users, failed_users, skipped_users, error_message, created_at, completed_at
+FROM platform_quota_batches`,
+			`DROP TABLE platform_quota_batches`,
+			`ALTER TABLE platform_quota_batches_new RENAME TO platform_quota_batches`,
+			`CREATE INDEX IF NOT EXISTS idx_platform_quota_batches_created ON platform_quota_batches(created_at DESC, id DESC)`,
+		} {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+		}
+		if err := checkForeignKeysInTx(ctx, tx); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
+func checkForeignKeysInTx(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	if rows.Next() {
+		return fmt.Errorf("foreign key check failed during table rebuild")
+	}
+	return rows.Err()
+}
+
+func (s *Store) withForeignKeysDisabled(ctx context.Context, fn func(conn *sql.Conn) error) (retErr error) {
+	conn, err := s.DB.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if _, restoreErr := conn.ExecContext(context.Background(), `PRAGMA foreign_keys = ON`); restoreErr != nil && retErr == nil {
+			retErr = restoreErr
+		}
+		if closeErr := conn.Close(); closeErr != nil && retErr == nil {
+			retErr = closeErr
+		}
+	}()
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+		return err
+	}
+	return fn(conn)
 }
 
 const timeLayout = "2006-01-02T15:04:05.000000000Z07:00"

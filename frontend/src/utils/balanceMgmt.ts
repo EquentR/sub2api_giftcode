@@ -170,3 +170,34 @@ export function formatDateTime(raw?: string | null): string {
   if (Number.isNaN(parsed.getTime())) return raw
   return parsed.toLocaleString('zh-CN', { hour12: false })
 }
+
+export function isAsyncActiveStatus(status?: string | null): boolean {
+  return status === 'pending' || status === 'running'
+}
+
+export interface AsyncBatchProgressShape {
+  matched_users?: number
+  succeeded_users?: number
+  failed_users?: number
+  skipped_users?: number
+}
+
+export function getProcessedUserCount(row?: AsyncBatchProgressShape | null): number {
+  if (!row) return 0
+  return Math.max(0, (row.succeeded_users ?? 0) + (row.failed_users ?? 0) + (row.skipped_users ?? 0))
+}
+
+export function computeBatchProgressPercent(row?: AsyncBatchProgressShape | null): number {
+  if (!row || !row.matched_users || row.matched_users <= 0) {
+    return 0
+  }
+  const done = getProcessedUserCount(row)
+  return Math.min(100, Math.max(0, Math.round((done / row.matched_users) * 100)))
+}
+
+export function generateClientRequestID(prefix = 'req'): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return `${prefix}-${globalThis.crypto.randomUUID()}`
+  }
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}

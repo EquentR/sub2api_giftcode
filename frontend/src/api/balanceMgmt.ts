@@ -70,6 +70,7 @@ export interface BalanceScheduleNextRunPreview {
 }
 
 export interface BalanceOperationAdhocInput extends TargetUserConfigPayload {
+  client_request_id?: string
   mode: 'reset_set' | 'add' | 'reclaim_zero'
   amount: number
   note: string
@@ -80,9 +81,11 @@ export interface BalanceOperationAdhocInput extends TargetUserConfigPayload {
 export interface BalanceOperationRun {
   id: number
   run_key: string
+  client_request_id?: string
   rule_id?: number | null
   rule_name_snapshot: string
   trigger_type: 'scheduled' | 'manual_rule' | 'manual_adhoc'
+  pending_action?: 'execute' | 'retry_failed'
   mode: 'reset_set' | 'add' | 'reclaim_zero'
   amount: number
   note: string
@@ -133,6 +136,7 @@ export interface BalanceOperationRunDetail {
 export interface PlatformQuotaBatch {
   id: number
   batch_key: string
+  client_request_id?: string
   action_type: 'set_limits' | 'reset_windows'
   request_json: string
   operator_upstream_user_id: number
@@ -311,10 +315,11 @@ export function toggleBalanceScheduleRule(id: number, enabled: boolean) {
   })
 }
 
-export function runBalanceScheduleRuleNow(id: number) {
+export function runBalanceScheduleRuleNow(id: number, payload?: { client_request_id?: string }) {
   return request<BalanceOperationRun>({
     method: 'POST',
     url: `/admin/balance-schedules/${id}/run-now`,
+    data: payload ?? {},
   })
 }
 
@@ -340,6 +345,13 @@ export function listBalanceOperationRuns(params: {
   })
 }
 
+export function getBalanceOperationRun(runID: number) {
+  return request<BalanceOperationRun>({
+    method: 'GET',
+    url: `/admin/balance-operations/runs/${runID}`,
+  })
+}
+
 export function listBalanceOperationRunDetails(runID: number) {
   return request<BalanceOperationRunDetail[] | null>({
     method: 'GET',
@@ -347,14 +359,17 @@ export function listBalanceOperationRunDetails(runID: number) {
   }).then(asArray)
 }
 
-export function retryFailedBalanceOperationRun(runID: number) {
+export function retryFailedBalanceOperationRun(runID: number, payload?: { client_request_id?: string }) {
   return request<BalanceOperationRun>({
     method: 'POST',
     url: `/admin/balance-operations/runs/${runID}/retry-failed`,
+    data: payload ?? {},
   })
 }
 
-export function batchSetPlatformQuotas(payload: { patches: PlatformQuotaPatchPayload[] } & TargetUserConfigPayload) {
+export function batchSetPlatformQuotas(
+  payload: { patches: PlatformQuotaPatchPayload[]; client_request_id?: string; sync?: boolean } & TargetUserConfigPayload,
+) {
   return request<PlatformQuotaBatch>({
     method: 'POST',
     url: '/admin/platform-quotas/batch-set',
@@ -362,7 +377,9 @@ export function batchSetPlatformQuotas(payload: { patches: PlatformQuotaPatchPay
   })
 }
 
-export function batchResetPlatformQuotas(payload: { platforms: string[] } & TargetUserConfigPayload) {
+export function batchResetPlatformQuotas(
+  payload: { platforms: string[]; client_request_id?: string; sync?: boolean } & TargetUserConfigPayload,
+) {
   return request<PlatformQuotaBatch>({
     method: 'POST',
     url: '/admin/platform-quotas/batch-reset',
@@ -375,6 +392,13 @@ export function listPlatformQuotaBatches(params: { action_type?: string; status?
     method: 'GET',
     url: '/admin/platform-quotas/batches',
     params,
+  })
+}
+
+export function getPlatformQuotaBatch(batchID: number) {
+  return request<PlatformQuotaBatch>({
+    method: 'GET',
+    url: `/admin/platform-quotas/batches/${batchID}`,
   })
 }
 

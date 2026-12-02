@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"encoding/json"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -14,6 +16,31 @@ import (
 
 type toggleRuleRequest struct {
 	Enabled bool `json:"enabled"`
+}
+
+type optionalClientRequestIDBody struct {
+	ClientRequestID string `json:"client_request_id"`
+}
+
+func bindOptionalClientRequestID(c *gin.Context) (string, bool) {
+	if c.Request.Body == nil {
+		return "", true
+	}
+	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, 4096))
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "invalid request body")
+		return "", false
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return "", true
+	}
+	var body optionalClientRequestIDBody
+	if err := json.Unmarshal(raw, &body); err != nil {
+		writeError(c, http.StatusBadRequest, "invalid request body")
+		return "", false
+	}
+	return body.ClientRequestID, true
 }
 
 func parseIDParam(c *gin.Context, name string) (int64, bool) {
@@ -188,13 +215,17 @@ func (h *Handlers) RunBalanceScheduleRuleNow(c *gin.Context) {
 	if !ok {
 		return
 	}
+	clientRequestID, ok := bindOptionalClientRequestID(c)
+	if !ok {
+		return
+	}
 	sessionUser, _ := getSessionUser(c)
-	run, err := h.service.TriggerBalanceScheduleRuleNow(c.Request.Context(), sessionUser, id)
+	run, err := h.service.StartBalanceScheduleRuleNow(c.Request.Context(), sessionUser, id, clientRequestID)
 	if err != nil {
 		writeServiceError(c, err)
 		return
 	}
-	writeSuccess(c, run)
+	writeAccepted(c, run)
 }
 
 func (h *Handlers) RunAdhocBalanceOperation(c *gin.Context) {
@@ -204,12 +235,12 @@ func (h *Handlers) RunAdhocBalanceOperation(c *gin.Context) {
 		return
 	}
 	sessionUser, _ := getSessionUser(c)
-	run, err := h.service.RunAdhocBalanceOperation(c.Request.Context(), sessionUser, req)
+	run, err := h.service.StartAdhocBalanceOperation(c.Request.Context(), sessionUser, req)
 	if err != nil {
 		writeServiceError(c, err)
 		return
 	}
-	writeCreated(c, run)
+	writeAccepted(c, run)
 }
 
 func (h *Handlers) ListBalanceOperationRuns(c *gin.Context) {
@@ -235,6 +266,19 @@ func (h *Handlers) ListBalanceOperationRuns(c *gin.Context) {
 	writeSuccess(c, res)
 }
 
+func (h *Handlers) GetBalanceOperationRun(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	run, err := h.service.GetBalanceOperationRun(c.Request.Context(), id)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeSuccess(c, run)
+}
+
 func (h *Handlers) ListBalanceOperationRunDetails(c *gin.Context) {
 	id, ok := parseIDParam(c, "id")
 	if !ok {
@@ -253,13 +297,17 @@ func (h *Handlers) RetryFailedBalanceOperationRun(c *gin.Context) {
 	if !ok {
 		return
 	}
+	clientRequestID, ok := bindOptionalClientRequestID(c)
+	if !ok {
+		return
+	}
 	sessionUser, _ := getSessionUser(c)
-	run, err := h.service.RetryFailedBalanceOperationRun(c.Request.Context(), sessionUser, id)
+	run, err := h.service.StartRetryFailedBalanceOperationRun(c.Request.Context(), sessionUser, id, clientRequestID)
 	if err != nil {
 		writeServiceError(c, err)
 		return
 	}
-	writeSuccess(c, run)
+	writeAccepted(c, run)
 }
 
 func (h *Handlers) BatchSetPlatformQuotas(c *gin.Context) {
@@ -269,12 +317,16 @@ func (h *Handlers) BatchSetPlatformQuotas(c *gin.Context) {
 		return
 	}
 	sessionUser, _ := getSessionUser(c)
-	batch, err := h.service.RunBatchSetPlatformQuotas(c.Request.Context(), sessionUser, req)
+	batch, err := h.service.SubmitBatchSetPlatformQuotas(c.Request.Context(), sessionUser, req)
 	if err != nil {
 		writeServiceError(c, err)
 		return
 	}
-	writeCreated(c, batch)
+	if req.Sync {
+		writeCreated(c, batch)
+		return
+	}
+	writeAccepted(c, batch)
 }
 
 func (h *Handlers) BatchResetPlatformQuotas(c *gin.Context) {
@@ -284,12 +336,16 @@ func (h *Handlers) BatchResetPlatformQuotas(c *gin.Context) {
 		return
 	}
 	sessionUser, _ := getSessionUser(c)
-	batch, err := h.service.RunBatchResetPlatformQuotas(c.Request.Context(), sessionUser, req)
+	batch, err := h.service.SubmitBatchResetPlatformQuotas(c.Request.Context(), sessionUser, req)
 	if err != nil {
 		writeServiceError(c, err)
 		return
 	}
-	writeCreated(c, batch)
+	if req.Sync {
+		writeCreated(c, batch)
+		return
+	}
+	writeAccepted(c, batch)
 }
 
 func (h *Handlers) ListPlatformQuotaBatches(c *gin.Context) {
@@ -308,6 +364,19 @@ func (h *Handlers) ListPlatformQuotaBatches(c *gin.Context) {
 		return
 	}
 	writeSuccess(c, res)
+}
+
+func (h *Handlers) GetPlatformQuotaBatch(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	batch, err := h.service.GetPlatformQuotaBatch(c.Request.Context(), id)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	writeSuccess(c, batch)
 }
 
 func (h *Handlers) ListPlatformQuotaBatchDetails(c *gin.Context) {

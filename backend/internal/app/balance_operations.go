@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	"sub2api-giftcode/backend/internal/models"
 	"sub2api-giftcode/backend/internal/sub2api"
@@ -22,6 +24,7 @@ type TargetUserConfig struct {
 }
 
 type BalanceOperationAdhocInput struct {
+	ClientRequestID     string   `json:"client_request_id,omitempty"`
 	Mode                string   `json:"mode"`
 	Amount              float64  `json:"amount"`
 	Note                string   `json:"note"`
@@ -94,7 +97,169 @@ func (s *Service) ListUpstreamUsersForBalanceMgmt(ctx context.Context, operator 
 	return out, nil
 }
 
+const balanceOperationRunSelectCols = `id, run_key, client_request_id, retry_client_request_id, request_digest, client_ip, rule_id, rule_name_snapshot, trigger_type, pending_action, mode, amount, note,
+       reset_platform_quotas, reset_platforms_json, target_config_json,
+       operator_upstream_user_id, operator_email, status,
+       total_users, matched_users, succeeded_users, failed_users, skipped_users,
+       total_reclaimed_amount, total_granted_amount, error_message,
+       scheduled_at, started_at, completed_at, created_at`
+
+func normalizeClientRequestID(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if err := validateMaxRunes("client_request_id", trimmed, 128); err != nil {
+		return "", err
+	}
+	return trimmed, nil
+}
+
+func (s *Service) WakeBalanceRunWorker() {
+	if s == nil || s.balanceRunWake == nil {
+		return
+	}
+	select {
+	case s.balanceRunWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Service) RunBalanceOperationLoop(ctx context.Context) {
+	if s == nil || s.db() == nil {
+		return
+	}
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		if err := s.ProcessPendingBalanceOperations(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("process pending balance operations failed: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.balanceRunWake:
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *Service) ProcessPendingBalanceOperations(ctx context.Context) error {
+	if s == nil || s.db() == nil {
+		return errors.New("database not configured")
+	}
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var nextID int64
+		err := s.db().QueryRowContext(ctx, `
+SELECT id FROM balance_operation_runs
+WHERE status = ?
+ORDER BY created_at ASC, id ASC
+LIMIT 1
+`, models.BalanceRunStatusPending).Scan(&nextID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := s.processSpecificBalanceOperationRun(ctx, nextID); err != nil {
+			return err
+		}
+	}
+}
+
+func (s *Service) getBalanceOperationRunByClientRequestIDTx(ctx context.Context, tx *sql.Tx, clientRequestID string) (*models.BalanceOperationRun, error) {
+	if clientRequestID == "" {
+		return nil, ErrNotFound
+	}
+	row := tx.QueryRowContext(ctx, `
+SELECT `+balanceOperationRunSelectCols+`
+FROM balance_operation_runs
+WHERE client_request_id = ? OR retry_client_request_id = ?
+`, clientRequestID, clientRequestID)
+	item, err := scanBalanceOperationRun(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
+func (s *Service) enqueueBalanceOperationRun(ctx context.Context, clientRequestID, requestDigest string, runInline bool, fn func(tx *sql.Tx, initialStatus string) (int64, error)) (*models.BalanceOperationRun, bool, error) {
+	runID, replayed, err := func() (int64, *models.BalanceOperationRun, error) {
+		s.balanceEnqueueMu.Lock()
+		defer s.balanceEnqueueMu.Unlock()
+
+		tx, err := s.db().BeginTx(ctx, nil)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		if clientRequestID != "" {
+			existing, lookupErr := s.getBalanceOperationRunByClientRequestIDTx(ctx, tx, clientRequestID)
+			if lookupErr == nil {
+				if existing.RetryClientRequestID == clientRequestID || existing.RequestDigest != requestDigest {
+					return 0, nil, withStableReason(ErrConflict, "client_request_id_conflict")
+				}
+				return existing.ID, existing, nil
+			}
+			if !errors.Is(lookupErr, ErrNotFound) {
+				return 0, nil, lookupErr
+			}
+		}
+
+		var activeCount int
+		if err := tx.QueryRowContext(ctx, `
+SELECT COUNT(1) FROM balance_operation_runs
+WHERE status IN (?, ?)
+`, models.BalanceRunStatusPending, models.BalanceRunStatusRunning).Scan(&activeCount); err != nil {
+			return 0, nil, err
+		}
+		if activeCount > 0 {
+			return 0, nil, withStableReason(ErrConflict, "balance_operation_in_progress")
+		}
+
+		initialStatus := models.BalanceRunStatusPending
+		if runInline {
+			initialStatus = models.BalanceRunStatusRunning
+		}
+		id, err := fn(tx, initialStatus)
+		if err != nil {
+			return 0, nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, nil, err
+		}
+		return id, nil, nil
+	}()
+	if err != nil {
+		return nil, false, err
+	}
+	if replayed != nil {
+		return replayed, true, nil
+	}
+	if !runInline {
+		s.WakeBalanceRunWorker()
+	}
+	run, err := s.GetBalanceOperationRun(context.WithoutCancel(ctx), runID)
+	return run, false, err
+}
+
+func (s *Service) StartAdhocBalanceOperation(ctx context.Context, operator *SessionUser, input BalanceOperationAdhocInput) (*models.BalanceOperationRun, error) {
+	return s.submitOrRunAdhocBalanceOperation(ctx, operator, input, false)
+}
+
 func (s *Service) RunAdhocBalanceOperation(ctx context.Context, operator *SessionUser, input BalanceOperationAdhocInput) (*models.BalanceOperationRun, error) {
+	return s.submitOrRunAdhocBalanceOperation(ctx, operator, input, true)
+}
+
+func (s *Service) submitOrRunAdhocBalanceOperation(ctx context.Context, operator *SessionUser, input BalanceOperationAdhocInput, forceInline bool) (*models.BalanceOperationRun, error) {
 	if err := s.requireUpstreamClient(); err != nil {
 		return nil, err
 	}
@@ -105,9 +270,14 @@ func (s *Service) RunAdhocBalanceOperation(ctx context.Context, operator *Sessio
 		return nil, ErrForbidden
 	}
 
+	clientReqID, err := normalizeClientRequestID(input.ClientRequestID)
+	if err != nil {
+		return nil, err
+	}
 	mode := strings.ToLower(strings.TrimSpace(input.Mode))
 	amount := input.Amount
-	if err := validateMaxRunes("note", strings.TrimSpace(input.Note), 500); err != nil {
+	cleanNote := strings.TrimSpace(input.Note)
+	if err := validateMaxRunes("note", cleanNote, 500); err != nil {
 		return nil, err
 	}
 	switch mode {
@@ -142,41 +312,66 @@ func (s *Service) RunAdhocBalanceOperation(ctx context.Context, operator *Sessio
 	}
 	now := s.now()
 	runKey := fmt.Sprintf("manual-adhoc-%s", token)
-	res, err := s.db().ExecContext(ctx, `
+	clientIP := auditClientIPFromContext(ctx)
+	digest := hashToken(marshalJSON(map[string]any{
+		"trigger":               models.BalanceRunTriggerManualAdhoc,
+		"mode":                  mode,
+		"amount":                amount,
+		"note":                  cleanNote,
+		"reset_platform_quotas": input.ResetPlatformQuotas,
+		"reset_platforms":       platforms,
+		"target":                targetCfg,
+	}))
+
+	run, replayed, err := s.enqueueBalanceOperationRun(ctx, clientReqID, digest, forceInline, func(tx *sql.Tx, initialStatus string) (int64, error) {
+		res, err := tx.ExecContext(ctx, `
 INSERT INTO balance_operation_runs (
-  run_key, rule_id, rule_name_snapshot, trigger_type, mode, amount, note,
-  reset_platform_quotas, reset_platforms_json, target_config_json,
+  run_key, client_request_id, retry_client_request_id, request_digest, client_ip, rule_id, rule_name_snapshot, trigger_type, pending_action,
+  mode, amount, note, reset_platform_quotas, reset_platforms_json, target_config_json,
   operator_upstream_user_id, operator_email, status, started_at, created_at
-) VALUES (?, NULL, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, '', ?, ?, NULL, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `,
-		runKey,
-		models.BalanceRunTriggerManualAdhoc,
-		mode,
-		amount,
-		strings.TrimSpace(input.Note),
-		boolToInt(input.ResetPlatformQuotas),
-		marshalJSON(platforms),
-		marshalJSON(targetCfg),
-		operator.User.ID,
-		actorEmailOrUsername(operator),
-		models.BalanceRunStatusRunning,
-		formatTime(now),
-		formatTime(now),
-	)
-	if err != nil {
+			runKey,
+			clientReqID,
+			digest,
+			clientIP,
+			models.BalanceRunTriggerManualAdhoc,
+			models.BalanceRunPendingActionExecute,
+			mode,
+			amount,
+			cleanNote,
+			boolToInt(input.ResetPlatformQuotas),
+			marshalJSON(platforms),
+			marshalJSON(targetCfg),
+			operator.User.ID,
+			actorEmailOrUsername(operator),
+			initialStatus,
+			formatTime(now),
+			formatTime(now),
+		)
+		if err != nil {
+			return 0, err
+		}
+		return res.LastInsertId()
+	})
+	if err != nil || replayed || !forceInline {
+		return run, err
+	}
+	if err := s.executeInlineBalanceOperationRun(ctx, run.ID, false); err != nil {
 		return nil, err
 	}
-	runID, err := res.LastInsertId()
-	if err != nil {
-		return nil, err
-	}
-	if err := s.executeClaimedBalanceRun(ctx, runID); err != nil {
-		return nil, err
-	}
-	return s.GetBalanceOperationRun(ctx, runID)
+	return s.GetBalanceOperationRun(context.WithoutCancel(ctx), run.ID)
+}
+
+func (s *Service) StartBalanceScheduleRuleNow(ctx context.Context, operator *SessionUser, ruleID int64, clientRequestID string) (*models.BalanceOperationRun, error) {
+	return s.submitOrRunBalanceScheduleRuleNow(ctx, operator, ruleID, clientRequestID, false)
 }
 
 func (s *Service) TriggerBalanceScheduleRuleNow(ctx context.Context, operator *SessionUser, ruleID int64) (*models.BalanceOperationRun, error) {
+	return s.submitOrRunBalanceScheduleRuleNow(ctx, operator, ruleID, "", true)
+}
+
+func (s *Service) submitOrRunBalanceScheduleRuleNow(ctx context.Context, operator *SessionUser, ruleID int64, clientRequestID string, forceInline bool) (*models.BalanceOperationRun, error) {
 	if err := s.requireUpstreamClient(); err != nil {
 		return nil, err
 	}
@@ -185,6 +380,10 @@ func (s *Service) TriggerBalanceScheduleRuleNow(ctx context.Context, operator *S
 	}
 	if operator == nil || !operator.IsAdmin {
 		return nil, ErrForbidden
+	}
+	clientReqID, err := normalizeClientRequestID(clientRequestID)
+	if err != nil {
+		return nil, err
 	}
 	rule, err := s.GetBalanceScheduleRule(ctx, ruleID)
 	if err != nil {
@@ -204,54 +403,181 @@ func (s *Service) TriggerBalanceScheduleRuleNow(ctx context.Context, operator *S
 		SelectedUserIDs: rule.SelectedUserIDs,
 		ExcludedUserIDs: rule.ExcludedUserIDs,
 	}
-	res, err := s.db().ExecContext(ctx, `
+	clientIP := auditClientIPFromContext(ctx)
+	digest := hashToken(marshalJSON(map[string]any{
+		"trigger":               models.BalanceRunTriggerManualRule,
+		"rule_id":               rule.ID,
+		"mode":                  rule.Mode,
+		"amount":                rule.Amount,
+		"note":                  rule.Note,
+		"reset_platform_quotas": rule.ResetPlatformQuotas,
+		"reset_platforms":       rule.ResetPlatforms,
+		"target":                targetCfg,
+	}))
+
+	run, replayed, err := s.enqueueBalanceOperationRun(ctx, clientReqID, digest, forceInline, func(tx *sql.Tx, initialStatus string) (int64, error) {
+		res, err := tx.ExecContext(ctx, `
 INSERT INTO balance_operation_runs (
-  run_key, rule_id, rule_name_snapshot, trigger_type, mode, amount, note,
-  reset_platform_quotas, reset_platforms_json, target_config_json,
+  run_key, client_request_id, retry_client_request_id, request_digest, client_ip, rule_id, rule_name_snapshot, trigger_type, pending_action,
+  mode, amount, note, reset_platform_quotas, reset_platforms_json, target_config_json,
   operator_upstream_user_id, operator_email, status, started_at, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `,
-		runKey,
-		rule.ID,
-		rule.Name,
-		models.BalanceRunTriggerManualRule,
-		rule.Mode,
-		rule.Amount,
-		rule.Note,
-		boolToInt(rule.ResetPlatformQuotas),
-		marshalJSON(rule.ResetPlatforms),
-		marshalJSON(targetCfg),
-		operator.User.ID,
-		actorEmailOrUsername(operator),
-		models.BalanceRunStatusRunning,
-		formatTime(now),
-		formatTime(now),
-	)
-	if err != nil {
+			runKey,
+			clientReqID,
+			digest,
+			clientIP,
+			rule.ID,
+			rule.Name,
+			models.BalanceRunTriggerManualRule,
+			models.BalanceRunPendingActionExecute,
+			rule.Mode,
+			rule.Amount,
+			rule.Note,
+			boolToInt(rule.ResetPlatformQuotas),
+			marshalJSON(rule.ResetPlatforms),
+			marshalJSON(targetCfg),
+			operator.User.ID,
+			actorEmailOrUsername(operator),
+			initialStatus,
+			formatTime(now),
+			formatTime(now),
+		)
+		if err != nil {
+			return 0, err
+		}
+		return res.LastInsertId()
+	})
+	if err != nil || replayed || !forceInline {
+		return run, err
+	}
+	if err := s.executeInlineBalanceOperationRun(ctx, run.ID, false); err != nil {
 		return nil, err
 	}
-	runID, err := res.LastInsertId()
-	if err != nil {
-		return nil, err
-	}
-	if err := s.executeClaimedBalanceRun(ctx, runID); err != nil {
-		return nil, err
-	}
-	return s.GetBalanceOperationRun(ctx, runID)
+	return s.GetBalanceOperationRun(context.WithoutCancel(ctx), run.ID)
 }
 
-func (s *Service) executeClaimedBalanceRun(ctx context.Context, runID int64) error {
+func (s *Service) processSpecificBalanceOperationRun(ctx context.Context, runID int64) error {
+	s.balanceExecMu.Lock()
+	defer s.balanceExecMu.Unlock()
+
+	persistCtx := context.WithoutCancel(ctx)
+	claimRes, err := s.db().ExecContext(persistCtx, `
+UPDATE balance_operation_runs
+SET status = ?, started_at = ?
+WHERE id = ? AND status = ?
+`, models.BalanceRunStatusRunning, formatTime(s.now()), runID, models.BalanceRunStatusPending)
+	if err != nil {
+		return err
+	}
+	claimed, _ := claimRes.RowsAffected()
+	if claimed == 0 {
+		return nil
+	}
+
+	run, err := s.GetBalanceOperationRun(persistCtx, runID)
+	if err != nil {
+		_ = s.ensureBalanceRunNotStuckRunning(persistCtx, runID, "execute_run", err)
+		return err
+	}
+	return s.runClaimedBalanceRunWithGuard(ctx, run, run.PendingAction == models.BalanceRunPendingActionRetryFailed)
+}
+
+func (s *Service) executeInlineBalanceOperationRun(ctx context.Context, runID int64, isRetry bool) error {
+	s.balanceExecMu.Lock()
+	defer s.balanceExecMu.Unlock()
+
+	persistCtx := context.WithoutCancel(ctx)
+	run, err := s.GetBalanceOperationRun(persistCtx, runID)
+	if err != nil {
+		auditAction := "execute_run"
+		if isRetry {
+			auditAction = "retry_failed"
+		}
+		_ = s.ensureBalanceRunNotStuckRunning(persistCtx, runID, auditAction, err)
+		return err
+	}
+	return s.runClaimedBalanceRunWithGuard(ctx, run, isRetry)
+}
+
+func (s *Service) runClaimedBalanceRunWithGuard(ctx context.Context, run *models.BalanceOperationRun, isRetry bool) (retErr error) {
+	auditAction := "execute_run"
+	if isRetry {
+		auditAction = "retry_failed"
+	}
+	persistCtx := WithAuditClientIP(context.WithoutCancel(ctx), run.ClientIP)
+	defer func() {
+		if r := recover(); r != nil {
+			panicErr := fmt.Errorf("panic while running balance operation: %v", r)
+			_ = s.ensureBalanceRunNotStuckRunning(persistCtx, run.ID, auditAction, panicErr)
+			panic(r)
+		}
+		if retErr != nil {
+			_ = s.ensureBalanceRunNotStuckRunning(persistCtx, run.ID, auditAction, retErr)
+		}
+	}()
+
+	runCtx := WithAuditClientIP(ctx, run.ClientIP)
+	if isRetry {
+		retErr = s.executeRetryBalanceOperationRun(runCtx, run)
+		return retErr
+	}
+	retErr = s.executeClaimedBalanceRun(runCtx, run.ID)
+	return retErr
+}
+
+func (s *Service) ensureBalanceRunNotStuckRunning(ctx context.Context, runID int64, auditAction string, cause error) error {
 	run, err := s.GetBalanceOperationRun(ctx, runID)
 	if err != nil {
 		return err
 	}
+	if run.Status != models.BalanceRunStatusRunning {
+		return nil
+	}
+	if cause == nil {
+		cause = errors.New("balance operation failed unexpectedly")
+	}
+	return s.finalizeFailedBalanceRunWithAction(ctx, run, auditAction, cause)
+}
+
+func (s *Service) syncBalanceRunProgress(ctx context.Context, runID int64) error {
+	var succeeded, failed, skipped int
+	var totalReclaimed, totalGranted float64
+	if err := s.db().QueryRowContext(ctx, `
+SELECT COALESCE(SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END), 0),
+       COALESCE(SUM(reclaimed_amount), 0),
+       COALESCE(SUM(granted_amount), 0)
+FROM balance_operation_run_details
+WHERE run_id = ?
+`, runID).Scan(&succeeded, &failed, &skipped, &totalReclaimed, &totalGranted); err != nil {
+		return err
+	}
+	_, err := s.db().ExecContext(ctx, `
+UPDATE balance_operation_runs
+SET succeeded_users = ?, failed_users = ?, skipped_users = ?,
+    total_reclaimed_amount = ?, total_granted_amount = ?
+WHERE id = ?
+`, succeeded, failed, skipped, totalReclaimed, totalGranted, runID)
+	return err
+}
+
+func (s *Service) executeClaimedBalanceRun(ctx context.Context, runID int64) error {
+	persistCtx := context.WithoutCancel(ctx)
+	run, err := s.GetBalanceOperationRun(persistCtx, runID)
+	if err != nil {
+		return err
+	}
+	persistCtx = WithAuditClientIP(persistCtx, run.ClientIP)
+
 	if err := s.requireUpstreamClient(); err != nil {
-		return s.finalizeFailedBalanceRun(ctx, run, err)
+		return s.finalizeFailedBalanceRun(persistCtx, run, err)
 	}
 
 	users, err := s.upstream.ListUsersAll(ctx)
 	if err != nil {
-		return s.finalizeFailedBalanceRun(ctx, run, err)
+		return s.finalizeFailedBalanceRun(persistCtx, run, err)
 	}
 
 	targetCfg := safeUnmarshalRaw(run.TargetConfigJSON, TargetUserConfig{
@@ -262,26 +588,39 @@ func (s *Service) executeClaimedBalanceRun(ctx context.Context, runID int64) err
 	matched := s.filterTargetUsers(users, targetCfg)
 	run.TotalUsers = countActiveNonDeletedUsers(users)
 	run.MatchedUsers = len(matched)
-	persistCtx := context.WithoutCancel(ctx)
 	if _, err := s.db().ExecContext(persistCtx, `
 UPDATE balance_operation_runs
 SET total_users = ?, matched_users = ?
 WHERE id = ?
 `, run.TotalUsers, run.MatchedUsers, run.ID); err != nil {
-		return err
+		return s.finalizeFailedBalanceRun(persistCtx, run, err)
 	}
 
 	for _, user := range matched {
+		if ctx.Err() != nil {
+			return s.finalizeFailedBalanceRun(persistCtx, run, ctx.Err())
+		}
 		detail := s.processBalanceRunUser(ctx, run, user)
 		if err := s.insertBalanceOperationRunDetail(persistCtx, detail); err != nil {
-			return err
+			return s.finalizeFailedBalanceRun(persistCtx, run, err)
+		}
+		if err := s.syncBalanceRunProgress(persistCtx, run.ID); err != nil {
+			return s.finalizeFailedBalanceRun(persistCtx, run, err)
 		}
 	}
 
 	return s.recalculateAndFinalizeBalanceRun(persistCtx, run.ID, "execute_run", auditActorTypeForRun(run.TriggerType), run.OperatorUpstreamUserID, run.OperatorEmail)
 }
 
+func (s *Service) StartRetryFailedBalanceOperationRun(ctx context.Context, operator *SessionUser, runID int64, clientRequestID string) (*models.BalanceOperationRun, error) {
+	return s.submitOrRunRetryFailedBalanceOperationRun(ctx, operator, runID, clientRequestID, false)
+}
+
 func (s *Service) RetryFailedBalanceOperationRun(ctx context.Context, operator *SessionUser, runID int64) (*models.BalanceOperationRun, error) {
+	return s.submitOrRunRetryFailedBalanceOperationRun(ctx, operator, runID, "", true)
+}
+
+func (s *Service) submitOrRunRetryFailedBalanceOperationRun(ctx context.Context, operator *SessionUser, runID int64, clientRequestID string, forceInline bool) (*models.BalanceOperationRun, error) {
 	if err := s.requireUpstreamClient(); err != nil {
 		return nil, err
 	}
@@ -291,71 +630,137 @@ func (s *Service) RetryFailedBalanceOperationRun(ctx context.Context, operator *
 	if operator == nil || !operator.IsAdmin {
 		return nil, ErrForbidden
 	}
-	run, err := s.GetBalanceOperationRun(ctx, runID)
+	if runID <= 0 {
+		return nil, ErrBadRequest
+	}
+	clientReqID, err := normalizeClientRequestID(clientRequestID)
 	if err != nil {
 		return nil, err
 	}
-	if run.Status == models.BalanceRunStatusRunning {
-		return nil, withStableReason(ErrConflict, "balance run is still running")
-	}
-	if run.Status != models.BalanceRunStatusCompletedWithFailures && run.Status != models.BalanceRunStatusFailed {
-		return nil, withStableReason(ErrBadRequest, "no failed items to retry")
-	}
+	clientIP := auditClientIPFromContext(ctx)
 
-	details, err := s.ListBalanceOperationRunDetails(ctx, runID)
-	if err != nil {
-		return nil, err
-	}
-	hasFailedDetail := false
-	for _, detail := range details {
-		if detail.Status == models.ItemStatusFailed {
-			hasFailedDetail = true
-			break
+	run, replayed, err := func() (*models.BalanceOperationRun, bool, error) {
+		s.balanceEnqueueMu.Lock()
+		defer s.balanceEnqueueMu.Unlock()
+
+		tx, err := s.db().BeginTx(ctx, nil)
+		if err != nil {
+			return nil, false, err
 		}
-	}
-	if !hasFailedDetail {
-		return nil, withStableReason(ErrBadRequest, "no failed items to retry")
-	}
+		defer func() { _ = tx.Rollback() }()
 
-	claimRes, err := s.db().ExecContext(ctx, `
+		if clientReqID != "" {
+			existing, lookupErr := s.getBalanceOperationRunByClientRequestIDTx(ctx, tx, clientReqID)
+			if lookupErr == nil {
+				if existing.ID != runID || existing.ClientRequestID == clientReqID {
+					return nil, false, withStableReason(ErrConflict, "client_request_id_conflict")
+				}
+				return existing, true, nil
+			}
+			if !errors.Is(lookupErr, ErrNotFound) {
+				return nil, false, lookupErr
+			}
+		}
+
+		var activeCount int
+		if err := tx.QueryRowContext(ctx, `
+SELECT COUNT(1) FROM balance_operation_runs
+WHERE status IN (?, ?)
+`, models.BalanceRunStatusPending, models.BalanceRunStatusRunning).Scan(&activeCount); err != nil {
+			return nil, false, err
+		}
+		if activeCount > 0 {
+			return nil, false, withStableReason(ErrConflict, "balance_operation_in_progress")
+		}
+
+		row := tx.QueryRowContext(ctx, `SELECT `+balanceOperationRunSelectCols+` FROM balance_operation_runs WHERE id = ?`, runID)
+		targetRun, err := scanBalanceOperationRun(row)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, ErrNotFound
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if targetRun.Status != models.BalanceRunStatusCompletedWithFailures && targetRun.Status != models.BalanceRunStatusFailed {
+			return nil, false, withStableReason(ErrBadRequest, "no failed items to retry")
+		}
+		var failedCount int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM balance_operation_run_details WHERE run_id = ? AND status = ?`, runID, models.ItemStatusFailed).Scan(&failedCount); err != nil {
+			return nil, false, err
+		}
+		if failedCount == 0 {
+			return nil, false, withStableReason(ErrBadRequest, "no failed items to retry")
+		}
+
+		nextStatus := models.BalanceRunStatusPending
+		if forceInline {
+			nextStatus = models.BalanceRunStatusRunning
+		}
+		if _, err := tx.ExecContext(ctx, `
 UPDATE balance_operation_runs
-SET status = ?
+SET status = ?, pending_action = ?, error_message = '', completed_at = NULL,
+    started_at = ?,
+    operator_upstream_user_id = ?, operator_email = ?, client_ip = ?,
+    retry_client_request_id = CASE WHEN ? <> '' THEN ? ELSE retry_client_request_id END
 WHERE id = ? AND status IN (?, ?)
-`, models.BalanceRunStatusRunning, runID, models.BalanceRunStatusCompletedWithFailures, models.BalanceRunStatusFailed)
+`, nextStatus, models.BalanceRunPendingActionRetryFailed, formatTime(s.now()), operator.User.ID, actorEmailOrUsername(operator), clientIP, clientReqID, clientReqID, runID, models.BalanceRunStatusCompletedWithFailures, models.BalanceRunStatusFailed); err != nil {
+			return nil, false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, false, err
+		}
+		return &targetRun, false, nil
+	}()
 	if err != nil {
 		return nil, err
 	}
-	claimed, _ := claimRes.RowsAffected()
-	if claimed == 0 {
-		return nil, withStableReason(ErrConflict, "balance run is still running")
+	if replayed {
+		return run, nil
 	}
+	if !forceInline {
+		s.WakeBalanceRunWorker()
+		return s.GetBalanceOperationRun(context.WithoutCancel(ctx), runID)
+	}
+	if err := s.executeInlineBalanceOperationRun(ctx, runID, true); err != nil {
+		return nil, err
+	}
+	return s.GetBalanceOperationRun(context.WithoutCancel(ctx), runID)
+}
 
-	persistCtx := context.WithoutCancel(ctx)
-	details, err = s.ListBalanceOperationRunDetails(persistCtx, runID)
+func (s *Service) executeRetryBalanceOperationRun(ctx context.Context, run *models.BalanceOperationRun) error {
+	persistCtx := WithAuditClientIP(context.WithoutCancel(ctx), run.ClientIP)
+	if err := s.requireUpstreamClient(); err != nil {
+		return s.finalizeFailedBalanceRunWithAction(persistCtx, run, "retry_failed", err)
+	}
+	details, err := s.ListBalanceOperationRunDetails(persistCtx, run.ID)
 	if err != nil {
-		_ = s.recalculateAndFinalizeBalanceRun(persistCtx, run.ID, "retry_failed", models.AuditActorAdmin, operator.User.ID, actorEmailOrUsername(operator))
-		return nil, err
+		_ = s.recalculateAndFinalizeBalanceRun(persistCtx, run.ID, "retry_failed", models.AuditActorAdmin, run.OperatorUpstreamUserID, run.OperatorEmail)
+		return err
 	}
 	for _, detail := range details {
 		if detail.Status != models.ItemStatusFailed {
 			continue
 		}
+		if ctx.Err() != nil {
+			_ = s.finalizeFailedBalanceRunWithAction(persistCtx, run, "retry_failed", ctx.Err())
+			return ctx.Err()
+		}
 		retrySuffix, err := newRandomToken(6)
 		if err != nil {
-			_ = s.recalculateAndFinalizeBalanceRun(persistCtx, run.ID, "retry_failed", models.AuditActorAdmin, operator.User.ID, actorEmailOrUsername(operator))
-			return nil, err
+			_ = s.recalculateAndFinalizeBalanceRun(persistCtx, run.ID, "retry_failed", models.AuditActorAdmin, run.OperatorUpstreamUserID, run.OperatorEmail)
+			return err
 		}
 		updated := s.retryBalanceRunDetail(ctx, run, detail, retrySuffix)
 		if err := s.updateBalanceOperationRunDetail(persistCtx, updated); err != nil {
-			_ = s.recalculateAndFinalizeBalanceRun(persistCtx, run.ID, "retry_failed", models.AuditActorAdmin, operator.User.ID, actorEmailOrUsername(operator))
-			return nil, err
+			_ = s.recalculateAndFinalizeBalanceRun(persistCtx, run.ID, "retry_failed", models.AuditActorAdmin, run.OperatorUpstreamUserID, run.OperatorEmail)
+			return err
+		}
+		if err := s.syncBalanceRunProgress(persistCtx, run.ID); err != nil {
+			_ = s.recalculateAndFinalizeBalanceRun(persistCtx, run.ID, "retry_failed", models.AuditActorAdmin, run.OperatorUpstreamUserID, run.OperatorEmail)
+			return err
 		}
 	}
-
-	if err := s.recalculateAndFinalizeBalanceRun(persistCtx, run.ID, "retry_failed", models.AuditActorAdmin, operator.User.ID, actorEmailOrUsername(operator)); err != nil {
-		return nil, err
-	}
-	return s.GetBalanceOperationRun(persistCtx, run.ID)
+	return s.recalculateAndFinalizeBalanceRun(persistCtx, run.ID, "retry_failed", models.AuditActorAdmin, run.OperatorUpstreamUserID, run.OperatorEmail)
 }
 
 func (s *Service) processBalanceRunUser(ctx context.Context, run *models.BalanceOperationRun, user sub2api.User) models.BalanceOperationRunDetail {
@@ -671,13 +1076,17 @@ func (s *Service) resetUserPlatformQuotasAllWindows(ctx context.Context, userID 
 }
 
 func (s *Service) finalizeFailedBalanceRun(ctx context.Context, run *models.BalanceOperationRun, cause error) error {
+	return s.finalizeFailedBalanceRunWithAction(ctx, run, "execute_run", cause)
+}
+
+func (s *Service) finalizeFailedBalanceRunWithAction(ctx context.Context, run *models.BalanceOperationRun, auditAction string, cause error) error {
 	now := s.now()
 	errMsg := cause.Error()
 	if _, err := s.db().ExecContext(ctx, `
 UPDATE balance_operation_runs
-SET status = ?, error_message = ?, completed_at = ?
+SET status = ?, pending_action = ?, error_message = ?, completed_at = ?
 WHERE id = ?
-`, models.BalanceRunStatusFailed, errMsg, formatTime(now), run.ID); err != nil {
+`, models.BalanceRunStatusFailed, models.BalanceRunPendingActionExecute, errMsg, formatTime(now), run.ID); err != nil {
 		return err
 	}
 	if run.RuleID != nil {
@@ -689,7 +1098,7 @@ WHERE id = ?
 	}
 	s.recordAuditBestEffort(ctx, BalanceMgmtAuditInput{
 		Category:     models.AuditCategoryBalanceRun,
-		Action:       "execute_run",
+		Action:       auditAction,
 		ActorType:    auditActorTypeForRun(run.TriggerType),
 		ActorID:      run.OperatorUpstreamUserID,
 		ActorLabel:   run.OperatorEmail,
@@ -728,9 +1137,16 @@ func (s *Service) recalculateAndFinalizeBalanceRun(ctx context.Context, runID in
 		}
 	}
 
+	processedCount := succeeded + failed + skipped
+	incomplete := run.MatchedUsers > 0 && processedCount < run.MatchedUsers
 	status := models.BalanceRunStatusCompleted
 	auditStatus := models.AuditStatusSuccess
-	if failed > 0 {
+	errMsg := ""
+	if incomplete {
+		status = models.BalanceRunStatusFailed
+		auditStatus = models.AuditStatusFailed
+		errMsg = fmt.Sprintf("run interrupted before all matched users were processed (%d/%d)", processedCount, run.MatchedUsers)
+	} else if failed > 0 {
 		status = models.BalanceRunStatusCompletedWithFailures
 		auditStatus = models.AuditStatusPartialSuccess
 		if succeeded == 0 && skipped == 0 {
@@ -742,9 +1158,9 @@ func (s *Service) recalculateAndFinalizeBalanceRun(ctx context.Context, runID in
 	if _, err := s.db().ExecContext(ctx, `
 UPDATE balance_operation_runs
 SET total_users = ?, matched_users = ?, succeeded_users = ?, failed_users = ?, skipped_users = ?,
-    total_reclaimed_amount = ?, total_granted_amount = ?, status = ?, completed_at = ?
+    total_reclaimed_amount = ?, total_granted_amount = ?, status = ?, pending_action = ?, error_message = ?, completed_at = ?
 WHERE id = ?
-`, run.TotalUsers, run.MatchedUsers, succeeded, failed, skipped, totalReclaimed, totalGranted, status, formatTime(now), run.ID); err != nil {
+`, run.TotalUsers, run.MatchedUsers, succeeded, failed, skipped, totalReclaimed, totalGranted, status, models.BalanceRunPendingActionExecute, errMsg, formatTime(now), run.ID); err != nil {
 		return err
 	}
 	if run.RuleID != nil {
@@ -884,12 +1300,7 @@ func (s *Service) ListBalanceOperationRuns(ctx context.Context, filter BalanceOp
 	offset := (page - 1) * pageSize
 	queryArgs := append(append([]any(nil), args...), pageSize, offset)
 	rows, err := s.db().QueryContext(ctx, `
-SELECT id, run_key, rule_id, rule_name_snapshot, trigger_type, mode, amount, note,
-       reset_platform_quotas, reset_platforms_json, target_config_json,
-       operator_upstream_user_id, operator_email, status,
-       total_users, matched_users, succeeded_users, failed_users, skipped_users,
-       total_reclaimed_amount, total_granted_amount, error_message,
-       scheduled_at, started_at, completed_at, created_at
+SELECT `+balanceOperationRunSelectCols+`
 FROM balance_operation_runs
 `+whereSQL+`
 ORDER BY id DESC
@@ -928,12 +1339,7 @@ func (s *Service) GetBalanceOperationRun(ctx context.Context, runID int64) (*mod
 		return nil, ErrBadRequest
 	}
 	row := s.db().QueryRowContext(ctx, `
-SELECT id, run_key, rule_id, rule_name_snapshot, trigger_type, mode, amount, note,
-       reset_platform_quotas, reset_platforms_json, target_config_json,
-       operator_upstream_user_id, operator_email, status,
-       total_users, matched_users, succeeded_users, failed_users, skipped_users,
-       total_reclaimed_amount, total_granted_amount, error_message,
-       scheduled_at, started_at, completed_at, created_at
+SELECT `+balanceOperationRunSelectCols+`
 FROM balance_operation_runs
 WHERE id = ?
 `, runID)
@@ -1054,9 +1460,14 @@ func scanBalanceOperationRun(scanner interface{ Scan(...any) error }) (models.Ba
 	err := scanner.Scan(
 		&item.ID,
 		&item.RunKey,
+		&item.ClientRequestID,
+		&item.RetryClientRequestID,
+		&item.RequestDigest,
+		&item.ClientIP,
 		&ruleID,
 		&item.RuleNameSnapshot,
 		&item.TriggerType,
+		&item.PendingAction,
 		&item.Mode,
 		&item.Amount,
 		&item.Note,
@@ -1114,10 +1525,21 @@ func (s *Service) RecoverStaleBalanceOperations(ctx context.Context) error {
 	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.ExecContext(ctx, `
+UPDATE balance_schedule_rules
+SET last_run_at = ?, last_run_status = ?, updated_at = ?
+WHERE id IN (
+  SELECT rule_id FROM balance_operation_runs
+  WHERE rule_id IS NOT NULL AND status = ?
+)
+`, now, models.BalanceRunStatusFailed, now, models.BalanceRunStatusRunning); err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
 UPDATE balance_operation_runs
-SET status = ?, error_message = CASE WHEN error_message = '' THEN 'interrupted by server restart' ELSE error_message END, completed_at = ?
+SET status = ?, pending_action = ?, error_message = CASE WHEN error_message = '' THEN 'interrupted by server restart' ELSE error_message END, completed_at = ?
 WHERE status = ?
-`, models.BalanceRunStatusFailed, now, models.BalanceRunStatusRunning); err != nil {
+`, models.BalanceRunStatusFailed, models.BalanceRunPendingActionExecute, now, models.BalanceRunStatusRunning); err != nil {
 		return err
 	}
 

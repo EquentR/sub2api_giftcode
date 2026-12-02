@@ -368,13 +368,20 @@ func (c *Client) ListUsersAll(ctx context.Context) ([]User, error) {
 	const pageSize = 100
 	page := 1
 	out := make([]User, 0)
+	seen := make(map[int64]struct{})
 	for {
 		var pageData paginatedEnvelope[User]
 		path := fmt.Sprintf("/api/v1/admin/users?page=%d&page_size=%d&include_subscriptions=false", page, pageSize)
 		if err := c.getJSONWithHeaders(ctx, path, map[string]string{"x-api-key": c.AdminAPIKey}, &pageData); err != nil {
 			return nil, err
 		}
-		out = append(out, pageData.Items...)
+		for _, item := range pageData.Items {
+			if _, dup := seen[item.ID]; dup {
+				continue
+			}
+			seen[item.ID] = struct{}{}
+			out = append(out, item)
+		}
 		if len(pageData.Items) == 0 || (pageData.Pages > 0 && page >= pageData.Pages) || (pageData.Pages <= 0 && int64(page*pageSize) >= pageData.Total) {
 			break
 		}

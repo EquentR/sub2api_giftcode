@@ -472,3 +472,207 @@ INSERT INTO oa_balance_recharges (
 	require.NoError(t, <-errCh)
 	require.Equal(t, 100.0, blockingMock.users[31].Balance) // credited once, not twice
 }
+
+func TestBalanceOperationsAsyncQueueProgressConflictAndScheduledQueue(t *testing.T) {
+	store, err := db.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	require.NoError(t, store.Migrate(context.Background()))
+
+	mock := newMockBalanceSub2API(
+		[]sub2api.User{
+			{ID: 41, Email: "u41@example.com", Role: "user", Status: "active", Balance: 0},
+			{ID: 42, Email: "u42@example.com", Role: "user", Status: "active", Balance: 0},
+		},
+		nil,
+	)
+	user42Entered := make(chan struct{})
+	releaseUser42 := make(chan struct{})
+	var u42Once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/admin/users/42/balance" {
+			u42Once.Do(func() { close(user42Entered) })
+			<-releaseUser42
+		}
+		mock.handler().ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	svc := New(nil, store, sub2api.NewClient(srv.URL, "admin-key"), nil)
+	ctx := context.Background()
+	admin := &SessionUser{User: sub2api.User{ID: 1, Email: "admin@example.com", Role: "admin"}, IsAdmin: true}
+
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	svc.nowFunc = func() time.Time {
+		return time.Date(2026, 12, 1, 0, 0, 0, 0, loc).UTC()
+	}
+	rule, err := svc.CreateBalanceScheduleRule(ctx, admin, BalanceScheduleRuleInput{
+		Name:         "Scheduled After Manual",
+		Enabled:      true,
+		Mode:         models.BalanceModeAdd,
+		Amount:       10,
+		ScheduleType: models.ScheduleTypeDaily,
+		Timezone:     "Asia/Shanghai",
+		IntervalValue: 1,
+		TimeOfDay:    "00:05:00",
+		AnchorDate:   "2026-12-01",
+		TargetScope:  models.TargetScopeSelected,
+		SelectedUserIDs: []int64{41},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, rule.NextRunAt)
+
+	// Start manual async operation
+	run, err := svc.StartAdhocBalanceOperation(ctx, admin, BalanceOperationAdhocInput{
+		ClientRequestID: "app-async-1",
+		Mode:            models.BalanceModeAdd,
+		Amount:          50,
+		TargetScope:     models.TargetScopeSelected,
+		SelectedUserIDs: []int64{41, 42},
+	})
+	require.NoError(t, err)
+	require.Equal(t, models.BalanceRunStatusPending, run.Status)
+
+	// Same client_request_id replays while pending
+	replayed, err := svc.StartAdhocBalanceOperation(ctx, admin, BalanceOperationAdhocInput{
+		ClientRequestID: "app-async-1",
+		Mode:            models.BalanceModeAdd,
+		Amount:          50,
+		TargetScope:     models.TargetScopeSelected,
+		SelectedUserIDs: []int64{41, 42},
+	})
+	require.NoError(t, err)
+	require.Equal(t, run.ID, replayed.ID)
+
+	// Different manual run rejected with ErrConflict while pending
+	_, conflictErr := svc.StartBalanceScheduleRuleNow(ctx, admin, rule.ID, "rule-now-conflict")
+	require.True(t, errors.Is(conflictErr, ErrConflict))
+	require.Equal(t, "balance_operation_in_progress", StableReason(conflictErr))
+
+	// Process manual run in background; pause right before user 42 finishes
+	procErrCh := make(chan error, 1)
+	go func() {
+		procErrCh <- svc.ProcessPendingBalanceOperations(ctx)
+	}()
+	<-user42Entered
+
+	// While user 42 is still blocked, live progress already reflects user 41 succeeded!
+	midRun, err := svc.GetBalanceOperationRun(ctx, run.ID)
+	require.NoError(t, err)
+	require.Equal(t, models.BalanceRunStatusRunning, midRun.Status)
+	require.Equal(t, 2, midRun.MatchedUsers)
+	require.Equal(t, 1, midRun.SucceededUsers)
+	require.InDelta(t, 50.0, midRun.TotalGrantedAmount, 0.001)
+
+	// Meanwhile, a scheduled run due at 00:05:00 can enqueue cleanly without 409!
+	svc.nowFunc = func() time.Time {
+		return time.Date(2026, 12, 1, 0, 5, 10, 0, loc).UTC()
+	}
+	require.NoError(t, svc.EnqueueDueBalanceSchedules(ctx))
+
+	var pendingScheduledCount int
+	require.NoError(t, store.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM balance_operation_runs WHERE rule_id = ? AND status = ?`, rule.ID, models.BalanceRunStatusPending).Scan(&pendingScheduledCount))
+	require.Equal(t, 1, pendingScheduledCount)
+
+	// Release user 42 -> ProcessPendingBalanceOperations finishes manual run AND then drains queued scheduled run serially!
+	close(releaseUser42)
+	require.NoError(t, <-procErrCh)
+
+	finalManual, err := svc.GetBalanceOperationRun(ctx, run.ID)
+	require.NoError(t, err)
+	require.Equal(t, models.BalanceRunStatusCompleted, finalManual.Status)
+	require.Equal(t, 2, finalManual.SucceededUsers)
+	require.InDelta(t, 60.0, mock.users[41].Balance, 0.001) // 50 from manual + 10 from queued scheduled run
+	require.InDelta(t, 50.0, mock.users[42].Balance, 0.001)
+
+	// Reusing client_request_id with mismatched payload returns ErrConflict(client_request_id_conflict)
+	_, mismatchErr := svc.StartAdhocBalanceOperation(ctx, admin, BalanceOperationAdhocInput{
+		ClientRequestID: "app-async-1",
+		Mode:            models.BalanceModeAdd,
+		Amount:          99,
+		TargetScope:     models.TargetScopeSelected,
+		SelectedUserIDs: []int64{41, 42},
+	})
+	require.True(t, errors.Is(mismatchErr, ErrConflict))
+	require.Equal(t, "client_request_id_conflict", StableReason(mismatchErr))
+}
+
+func TestBalanceOperationsRetryIdempotencyAndIncompleteRecovery(t *testing.T) {
+	store, err := db.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	require.NoError(t, store.Migrate(context.Background()))
+
+	mock := newMockBalanceSub2API(
+		[]sub2api.User{
+			{ID: 51, Email: "u51@example.com", Role: "user", Status: "active", Balance: 0},
+			{ID: 52, Email: "u52@example.com", Role: "user", Status: "active", Balance: 0},
+		},
+		nil,
+	)
+	mock.failNextBalance[51] = true
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	svc := New(nil, store, sub2api.NewClient(srv.URL, "admin-key"), nil)
+	ctx := context.Background()
+	admin := &SessionUser{User: sub2api.User{ID: 1, Email: "admin@example.com", Role: "admin"}, IsAdmin: true}
+
+	// Create run with client_request_id = "orig-req-51" -> user 51 fails, user 52 succeeds
+	run, err := svc.RunAdhocBalanceOperation(ctx, admin, BalanceOperationAdhocInput{
+		ClientRequestID: "orig-req-51",
+		Mode:            models.BalanceModeAdd,
+		Amount:          20,
+		TargetScope:     models.TargetScopeSelected,
+		SelectedUserIDs: []int64{51, 52},
+	})
+	require.NoError(t, err)
+	require.Equal(t, models.BalanceRunStatusCompletedWithFailures, run.Status)
+
+	// Attempting retry with original creation client_request_id must fail with client_request_id_conflict
+	_, reuseOrigErr := svc.StartRetryFailedBalanceOperationRun(ctx, admin, run.ID, "orig-req-51")
+	require.True(t, errors.Is(reuseOrigErr, ErrConflict))
+	require.Equal(t, "client_request_id_conflict", StableReason(reuseOrigErr))
+
+	// Retry with dedicated retry client_request_id preserves original client_request_id and replays cleanly
+	_, err = svc.StartRetryFailedBalanceOperationRun(ctx, admin, run.ID, "retry-req-51")
+	require.NoError(t, err)
+	require.NoError(t, svc.ProcessPendingBalanceOperations(ctx))
+
+	retriedReplay, err := svc.StartRetryFailedBalanceOperationRun(ctx, admin, run.ID, "retry-req-51")
+	require.NoError(t, err)
+	require.Equal(t, models.BalanceRunStatusCompleted, retriedReplay.Status)
+	require.Equal(t, "orig-req-51", retriedReplay.ClientRequestID)
+	require.Equal(t, "retry-req-51", retriedReplay.RetryClientRequestID)
+
+	// Interrupted mid-run crash recovery: 1 detail inserted out of matched_users=3, scheduled rule updated,
+	// and retrying that 1 failed detail marks the run failed (incomplete) instead of falsely completed.
+	_, err = store.DB.ExecContext(ctx, `
+INSERT INTO balance_schedule_rules (
+  id, name, enabled, mode, amount, schedule_type, timezone, target_scope, created_at, updated_at
+) VALUES (99, 'CrashRule', 1, 'add', 10, 'daily', 'Asia/Shanghai', 'all', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+`)
+	require.NoError(t, err)
+	_, err = store.DB.ExecContext(ctx, `
+INSERT INTO balance_operation_runs (
+  id, run_key, rule_id, rule_name_snapshot, trigger_type, mode, amount, status, total_users, matched_users, started_at, created_at
+) VALUES (999, 'crashed-partial', 99, 'CrashRule', 'scheduled', 'add', 10, 'running', 3, 3, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+`)
+	require.NoError(t, err)
+	_, err = store.DB.ExecContext(ctx, `
+INSERT INTO balance_operation_run_details (
+  run_id, detail_key, upstream_user_id, email, balance_status, quota_reset_status, status, created_at, updated_at
+) VALUES (999, 'crashed-partial:51', 51, 'u51@example.com', 'failed', 'not_requested', 'failed', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+`)
+	require.NoError(t, err)
+
+	require.NoError(t, svc.RecoverStaleBalanceOperations(ctx))
+	recoveredRule, err := svc.GetBalanceScheduleRule(ctx, 99)
+	require.NoError(t, err)
+	require.Equal(t, models.BalanceRunStatusFailed, recoveredRule.LastRunStatus)
+
+	retriedCrashed, err := svc.RetryFailedBalanceOperationRun(ctx, admin, 999)
+	require.NoError(t, err)
+	require.Equal(t, models.BalanceRunStatusFailed, retriedCrashed.Status)
+	require.Contains(t, retriedCrashed.ErrorMessage, "1/3")
+}

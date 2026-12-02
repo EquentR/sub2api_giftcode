@@ -3,15 +3,22 @@ package app
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	"sub2api-giftcode/backend/internal/models"
 	"sub2api-giftcode/backend/internal/sub2api"
 )
+
+const platformQuotaBatchSelectCols = `id, batch_key, client_request_id, request_digest, client_ip, action_type, request_json, operator_upstream_user_id, operator_email,
+       status, total_users, matched_users, succeeded_users, failed_users, skipped_users,
+       error_message, created_at, completed_at`
 
 type PlatformLimitDimension struct {
 	Op    string   `json:"op"`
@@ -26,6 +33,8 @@ type PlatformQuotaPatch struct {
 }
 
 type BatchSetPlatformQuotasInput struct {
+	ClientRequestID string               `json:"client_request_id,omitempty"`
+	Sync            bool                 `json:"sync,omitempty"`
 	Patches         []PlatformQuotaPatch `json:"patches"`
 	TargetScope     string               `json:"target_scope"`
 	ExcludeAdmin    bool                 `json:"exclude_admin"`
@@ -35,12 +44,20 @@ type BatchSetPlatformQuotasInput struct {
 }
 
 type BatchResetPlatformQuotasInput struct {
+	ClientRequestID string   `json:"client_request_id,omitempty"`
+	Sync            bool     `json:"sync,omitempty"`
 	Platforms       []string `json:"platforms"`
 	TargetScope     string   `json:"target_scope"`
 	ExcludeAdmin    bool     `json:"exclude_admin"`
 	ExcludeDisabled bool     `json:"exclude_disabled"`
 	SelectedUserIDs []int64  `json:"selected_user_ids"`
 	ExcludedUserIDs []int64  `json:"excluded_user_ids"`
+}
+
+type storedQuotaBatchRequest struct {
+	Patches   []PlatformQuotaPatch `json:"patches,omitempty"`
+	Platforms []string             `json:"platforms,omitempty"`
+	Target    TargetUserConfig     `json:"target"`
 }
 
 type PlatformQuotaBatchesFilter struct {
@@ -75,149 +92,392 @@ func (s *Service) GetUpstreamUserPlatformQuotas(ctx context.Context, operator *S
 	return quotas, nil
 }
 
-func (s *Service) RunBatchSetPlatformQuotas(ctx context.Context, operator *SessionUser, input BatchSetPlatformQuotasInput) (*models.PlatformQuotaBatch, error) {
-	if err := s.requireUpstreamClient(); err != nil {
-		return nil, err
+func (s *Service) WakePlatformQuotaWorker() {
+	if s == nil || s.quotaBatchWake == nil {
+		return
 	}
-	if s.db() == nil {
-		return nil, errors.New("database not configured")
+	select {
+	case s.quotaBatchWake <- struct{}{}:
+	default:
 	}
-	if operator == nil || !operator.IsAdmin {
-		return nil, ErrForbidden
+}
+
+func (s *Service) RunPlatformQuotaLoop(ctx context.Context) {
+	if s == nil || s.db() == nil {
+		return
 	}
-	patches, err := normalizeAndValidateQuotaPatches(input.Patches)
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		if err := s.ProcessPendingPlatformQuotaBatches(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("process pending platform quota batches failed: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.quotaBatchWake:
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *Service) ProcessPendingPlatformQuotaBatches(ctx context.Context) error {
+	if s == nil || s.db() == nil {
+		return errors.New("database not configured")
+	}
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var nextID int64
+		err := s.db().QueryRowContext(ctx, `
+SELECT id FROM platform_quota_batches
+WHERE status = ?
+ORDER BY created_at ASC, id ASC
+LIMIT 1
+`, models.BalanceRunStatusPending).Scan(&nextID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := s.claimAndExecutePlatformQuotaBatch(ctx, nextID); err != nil {
+			return err
+		}
+	}
+}
+
+func (s *Service) getPlatformQuotaBatchByClientRequestIDTx(ctx context.Context, tx *sql.Tx, clientRequestID string) (*models.PlatformQuotaBatch, error) {
+	if clientRequestID == "" {
+		return nil, ErrNotFound
+	}
+	row := tx.QueryRowContext(ctx, `SELECT `+platformQuotaBatchSelectCols+` FROM platform_quota_batches WHERE client_request_id = ?`, clientRequestID)
+	item, err := scanPlatformQuotaBatch(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
-	targetCfg, err := normalizeAndValidateTargetConfig(TargetUserConfig{
+	return &item, nil
+}
+
+func (s *Service) enqueuePlatformQuotaBatch(ctx context.Context, operator *SessionUser, actionType, clientRequestID, requestDigest, reqJSON string, runInline bool) (*models.PlatformQuotaBatch, bool, error) {
+	batch, replayed, err := func() (*models.PlatformQuotaBatch, bool, error) {
+		s.quotaEnqueueMu.Lock()
+		defer s.quotaEnqueueMu.Unlock()
+
+		tx, err := s.db().BeginTx(ctx, nil)
+		if err != nil {
+			return nil, false, err
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		if clientRequestID != "" {
+			existing, lookupErr := s.getPlatformQuotaBatchByClientRequestIDTx(ctx, tx, clientRequestID)
+			if lookupErr == nil {
+				if existing.RequestDigest != requestDigest {
+					return nil, false, withStableReason(ErrConflict, "client_request_id_conflict")
+				}
+				return existing, true, nil
+			}
+			if !errors.Is(lookupErr, ErrNotFound) {
+				return nil, false, lookupErr
+			}
+		}
+
+		var activeCount int
+		if err := tx.QueryRowContext(ctx, `
+SELECT COUNT(1) FROM platform_quota_batches
+WHERE status IN (?, ?)
+`, models.BalanceRunStatusPending, models.BalanceRunStatusRunning).Scan(&activeCount); err != nil {
+			return nil, false, err
+		}
+		if activeCount > 0 {
+			return nil, false, withStableReason(ErrConflict, "platform_quota_batch_in_progress")
+		}
+
+		token, err := newRandomToken(10)
+		if err != nil {
+			return nil, false, err
+		}
+		now := s.now()
+		batchKey := fmt.Sprintf("pq-%s-%s", actionType, token)
+		initialStatus := models.BalanceRunStatusPending
+		if runInline {
+			initialStatus = models.BalanceRunStatusRunning
+		}
+		clientIP := auditClientIPFromContext(ctx)
+
+		res, err := tx.ExecContext(ctx, `
+INSERT INTO platform_quota_batches (
+  batch_key, client_request_id, request_digest, client_ip, action_type, request_json, operator_upstream_user_id, operator_email, status, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`, batchKey, clientRequestID, requestDigest, clientIP, actionType, reqJSON, operator.User.ID, actorEmailOrUsername(operator), initialStatus, formatTime(now))
+		if err != nil {
+			return nil, false, err
+		}
+		batchID, err := res.LastInsertId()
+		if err != nil {
+			return nil, false, err
+		}
+		row := tx.QueryRowContext(ctx, `SELECT `+platformQuotaBatchSelectCols+` FROM platform_quota_batches WHERE id = ?`, batchID)
+		created, err := scanPlatformQuotaBatch(row)
+		if err != nil {
+			return nil, false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, false, err
+		}
+		return &created, false, nil
+	}()
+	if err != nil || replayed {
+		return batch, replayed, err
+	}
+	if !runInline {
+		s.WakePlatformQuotaWorker()
+	}
+	return batch, false, nil
+}
+
+func (s *Service) validateSingleUserSyncTarget(syncMode bool, targetCfg TargetUserConfig) error {
+	if !syncMode {
+		return nil
+	}
+	if targetCfg.TargetScope != models.TargetScopeSelected || len(targetCfg.SelectedUserIDs) != 1 {
+		return withStableReason(ErrBadRequest, "sync execution is only allowed for a single selected user")
+	}
+	return nil
+}
+
+func (s *Service) SubmitBatchSetPlatformQuotas(ctx context.Context, operator *SessionUser, input BatchSetPlatformQuotasInput) (*models.PlatformQuotaBatch, error) {
+	return s.submitOrRunBatchSetPlatformQuotas(ctx, operator, input, false)
+}
+
+func (s *Service) RunBatchSetPlatformQuotas(ctx context.Context, operator *SessionUser, input BatchSetPlatformQuotasInput) (*models.PlatformQuotaBatch, error) {
+	return s.submitOrRunBatchSetPlatformQuotas(ctx, operator, input, true)
+}
+
+func (s *Service) submitOrRunBatchSetPlatformQuotas(ctx context.Context, operator *SessionUser, input BatchSetPlatformQuotasInput, forceInline bool) (*models.PlatformQuotaBatch, error) {
+	patches, err := normalizeAndValidateQuotaPatches(input.Patches)
+	if err != nil {
+		// Auth/db checks first to keep status semantics consistent.
+		if preErr := s.validateQuotaOperatorAndDB(operator); preErr != nil {
+			return nil, preErr
+		}
+		return nil, err
+	}
+	targetCfg := TargetUserConfig{
 		TargetScope:     input.TargetScope,
 		ExcludeAdmin:    input.ExcludeAdmin,
 		ExcludeDisabled: input.ExcludeDisabled,
 		SelectedUserIDs: input.SelectedUserIDs,
 		ExcludedUserIDs: input.ExcludedUserIDs,
-	})
-	if err != nil {
-		return nil, err
 	}
+	return s.submitOrRunPlatformQuotaBatch(ctx, operator, models.QuotaActionSetLimits, input.ClientRequestID, input.Sync, forceInline, targetCfg, storedQuotaBatchRequest{Patches: patches})
+}
 
-	reqJSON := marshalJSON(map[string]any{
-		"patches": patches,
-		"target":  targetCfg,
-	})
-	return s.runPlatformQuotaBatch(ctx, operator, models.QuotaActionSetLimits, reqJSON, targetCfg, func(user sub2api.User, batchKey string) models.PlatformQuotaBatchDetail {
-		return s.applyPlatformQuotaPatchesForUser(ctx, batchKey, user, patches)
-	}, func(b *models.PlatformQuotaBatch) string {
-		platforms := make([]string, 0, len(patches))
-		for _, p := range patches {
-			platforms = append(platforms, p.Platform)
-		}
-		return fmt.Sprintf("批量设置平台限额（%s）：匹配%d人，成功%d，失败%d", strings.Join(platforms, ","), b.MatchedUsers, b.SucceededUsers, b.FailedUsers)
-	})
+func (s *Service) SubmitBatchResetPlatformQuotas(ctx context.Context, operator *SessionUser, input BatchResetPlatformQuotasInput) (*models.PlatformQuotaBatch, error) {
+	return s.submitOrRunBatchResetPlatformQuotas(ctx, operator, input, false)
 }
 
 func (s *Service) RunBatchResetPlatformQuotas(ctx context.Context, operator *SessionUser, input BatchResetPlatformQuotasInput) (*models.PlatformQuotaBatch, error) {
-	if err := s.requireUpstreamClient(); err != nil {
-		return nil, err
-	}
-	if s.db() == nil {
-		return nil, errors.New("database not configured")
-	}
-	if operator == nil || !operator.IsAdmin {
-		return nil, ErrForbidden
-	}
+	return s.submitOrRunBatchResetPlatformQuotas(ctx, operator, input, true)
+}
+
+func (s *Service) submitOrRunBatchResetPlatformQuotas(ctx context.Context, operator *SessionUser, input BatchResetPlatformQuotasInput, forceInline bool) (*models.PlatformQuotaBatch, error) {
 	platforms, err := normalizeAndValidateQuotaPlatforms(input.Platforms)
 	if err != nil {
+		if preErr := s.validateQuotaOperatorAndDB(operator); preErr != nil {
+			return nil, preErr
+		}
 		return nil, err
 	}
-	targetCfg, err := normalizeAndValidateTargetConfig(TargetUserConfig{
+	targetCfg := TargetUserConfig{
 		TargetScope:     input.TargetScope,
 		ExcludeAdmin:    input.ExcludeAdmin,
 		ExcludeDisabled: input.ExcludeDisabled,
 		SelectedUserIDs: input.SelectedUserIDs,
 		ExcludedUserIDs: input.ExcludedUserIDs,
-	})
-	if err != nil {
-		return nil, err
 	}
-
-	reqJSON := marshalJSON(map[string]any{
-		"platforms": platforms,
-		"target":    targetCfg,
-	})
-	return s.runPlatformQuotaBatch(ctx, operator, models.QuotaActionResetWindows, reqJSON, targetCfg, func(user sub2api.User, batchKey string) models.PlatformQuotaBatchDetail {
-		return s.resetPlatformQuotasForBatchUser(ctx, batchKey, user, platforms)
-	}, func(b *models.PlatformQuotaBatch) string {
-		scopeLabel := "全部已配置平台"
-		if len(platforms) > 0 {
-			scopeLabel = strings.Join(platforms, ",")
-		}
-		return fmt.Sprintf("批量重置平台限额（%s）：匹配%d人，成功%d，跳过%d，失败%d", scopeLabel, b.MatchedUsers, b.SucceededUsers, b.SkippedUsers, b.FailedUsers)
-	})
+	return s.submitOrRunPlatformQuotaBatch(ctx, operator, models.QuotaActionResetWindows, input.ClientRequestID, input.Sync, forceInline, targetCfg, storedQuotaBatchRequest{Platforms: platforms})
 }
 
-func (s *Service) runPlatformQuotaBatch(
+func (s *Service) validateQuotaOperatorAndDB(operator *SessionUser) error {
+	if err := s.requireUpstreamClient(); err != nil {
+		return err
+	}
+	if s.db() == nil {
+		return errors.New("database not configured")
+	}
+	if operator == nil || !operator.IsAdmin {
+		return ErrForbidden
+	}
+	return nil
+}
+
+func (s *Service) submitOrRunPlatformQuotaBatch(
 	ctx context.Context,
 	operator *SessionUser,
 	actionType string,
-	reqJSON string,
-	targetCfg TargetUserConfig,
-	perUser func(user sub2api.User, batchKey string) models.PlatformQuotaBatchDetail,
-	summaryFn func(b *models.PlatformQuotaBatch) string,
+	rawClientRequestID string,
+	syncFlag bool,
+	forceInline bool,
+	rawTarget TargetUserConfig,
+	payload storedQuotaBatchRequest,
 ) (*models.PlatformQuotaBatch, error) {
-	token, err := newRandomToken(10)
+	if err := s.validateQuotaOperatorAndDB(operator); err != nil {
+		return nil, err
+	}
+	clientReqID, err := normalizeClientRequestID(rawClientRequestID)
 	if err != nil {
 		return nil, err
 	}
-	now := s.now()
-	batchKey := fmt.Sprintf("pq-%s-%s", actionType, token)
-	res, err := s.db().ExecContext(ctx, `
-INSERT INTO platform_quota_batches (
-  batch_key, action_type, request_json, operator_upstream_user_id, operator_email, status, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?)
-`, batchKey, actionType, reqJSON, operator.User.ID, actorEmailOrUsername(operator), models.BalanceRunStatusRunning, formatTime(now))
+	targetCfg, err := normalizeAndValidateTargetConfig(rawTarget)
 	if err != nil {
 		return nil, err
 	}
-	batchID, err := res.LastInsertId()
-	if err != nil {
+	if !forceInline {
+		if err := s.validateSingleUserSyncTarget(syncFlag, targetCfg); err != nil {
+			return nil, err
+		}
+	}
+
+	payload.Target = targetCfg
+	reqJSON := marshalJSON(payload)
+	digest := hashToken(marshalJSON(map[string]any{
+		"action_type": actionType,
+		"sync":        syncFlag,
+		"request":     payload,
+	}))
+	runInline := forceInline || syncFlag
+	batch, replayed, err := s.enqueuePlatformQuotaBatch(ctx, operator, actionType, clientReqID, digest, reqJSON, runInline)
+	if err != nil || replayed || !runInline {
+		return batch, err
+	}
+	if err := s.executeClaimedPlatformQuotaBatch(ctx, batch.ID); err != nil {
 		return nil, err
+	}
+	return s.GetPlatformQuotaBatch(context.WithoutCancel(ctx), batch.ID)
+}
+
+func (s *Service) claimAndExecutePlatformQuotaBatch(ctx context.Context, batchID int64) error {
+	s.quotaExecMu.Lock()
+	defer s.quotaExecMu.Unlock()
+
+	persistCtx := context.WithoutCancel(ctx)
+	res, err := s.db().ExecContext(persistCtx, `
+UPDATE platform_quota_batches
+SET status = ?
+WHERE id = ? AND status = ?
+`, models.BalanceRunStatusRunning, batchID, models.BalanceRunStatusPending)
+	if err != nil {
+		return err
+	}
+	claimed, _ := res.RowsAffected()
+	if claimed == 0 {
+		return nil
+	}
+	return s.runClaimedPlatformQuotaBatchWithGuard(ctx, batchID)
+}
+
+func (s *Service) executeClaimedPlatformQuotaBatch(ctx context.Context, batchID int64) error {
+	s.quotaExecMu.Lock()
+	defer s.quotaExecMu.Unlock()
+	return s.runClaimedPlatformQuotaBatchWithGuard(ctx, batchID)
+}
+
+func (s *Service) runClaimedPlatformQuotaBatchWithGuard(ctx context.Context, batchID int64) (retErr error) {
+	persistCtx := context.WithoutCancel(ctx)
+	defer func() {
+		if r := recover(); r != nil {
+			panicErr := fmt.Errorf("panic while running platform quota batch: %v", r)
+			_ = s.ensurePlatformQuotaBatchNotStuckRunning(persistCtx, batchID, panicErr)
+			panic(r)
+		}
+		if retErr != nil {
+			_ = s.ensurePlatformQuotaBatchNotStuckRunning(persistCtx, batchID, retErr)
+		}
+	}()
+	retErr = s.executeClaimedPlatformQuotaBatchLocked(ctx, batchID)
+	return retErr
+}
+
+func (s *Service) ensurePlatformQuotaBatchNotStuckRunning(ctx context.Context, batchID int64, cause error) error {
+	batch, err := s.GetPlatformQuotaBatch(ctx, batchID)
+	if err != nil {
+		return err
+	}
+	if batch.Status != models.BalanceRunStatusRunning {
+		return nil
+	}
+	if cause == nil {
+		cause = errors.New("platform quota batch failed unexpectedly")
+	}
+	return s.finalizeFailedPlatformQuotaBatch(WithAuditClientIP(ctx, batch.ClientIP), batch, cause)
+}
+
+func (s *Service) executeClaimedPlatformQuotaBatchLocked(ctx context.Context, batchID int64) error {
+	persistCtx := context.WithoutCancel(ctx)
+	batch, err := s.GetPlatformQuotaBatch(persistCtx, batchID)
+	if err != nil {
+		return err
+	}
+	persistCtx = WithAuditClientIP(persistCtx, batch.ClientIP)
+	if err := s.requireUpstreamClient(); err != nil {
+		return s.finalizeFailedPlatformQuotaBatch(persistCtx, batch, err)
+	}
+
+	var req storedQuotaBatchRequest
+	if err := json.Unmarshal([]byte(batch.RequestJSON), &req); err != nil {
+		return s.finalizeFailedPlatformQuotaBatch(persistCtx, batch, err)
 	}
 
 	users, err := s.upstream.ListUsersAll(ctx)
-	persistCtx := context.WithoutCancel(ctx)
 	if err != nil {
-		completedAt := s.now()
-		_, _ = s.db().ExecContext(persistCtx, `
-UPDATE platform_quota_batches
-SET status = ?, error_message = ?, completed_at = ?
-WHERE id = ?
-`, models.BalanceRunStatusFailed, err.Error(), formatTime(completedAt), batchID)
-		s.recordAuditBestEffort(persistCtx, BalanceMgmtAuditInput{
-			Category:     models.AuditCategoryPlatformQuota,
-			Action:       actionType,
-			ActorType:    models.AuditActorAdmin,
-			ActorID:      operator.User.ID,
-			ActorLabel:   actorEmailOrUsername(operator),
-			TargetType:   "platform_quota_batch",
-			TargetID:     strconv.FormatInt(batchID, 10),
-			TargetLabel:  batchKey,
-			Summary:      fmt.Sprintf("平台限额批量任务(%s)拉取用户列表失败", actionType),
-			Status:       models.AuditStatusFailed,
-			ErrorMessage: err.Error(),
-		})
-		return s.GetPlatformQuotaBatch(persistCtx, batchID)
+		return s.finalizeFailedPlatformQuotaBatch(persistCtx, batch, err)
 	}
 
-	matched := s.filterTargetUsers(users, targetCfg)
+	matched := s.filterTargetUsers(users, req.Target)
 	totalUsers := countActiveNonDeletedUsers(users)
 	matchedUsers := len(matched)
+	if _, err := s.db().ExecContext(persistCtx, `
+UPDATE platform_quota_batches
+SET total_users = ?, matched_users = ?
+WHERE id = ?
+`, totalUsers, matchedUsers, batch.ID); err != nil {
+		return s.finalizeFailedPlatformQuotaBatch(persistCtx, batch, err)
+	}
 
 	var succeeded, failed, skipped int
 	for _, user := range matched {
-		detail := perUser(user, batchKey)
-		detail.BatchID = batchID
+		if ctx.Err() != nil {
+			return s.finalizeFailedPlatformQuotaBatch(persistCtx, batch, ctx.Err())
+		}
+		var detail models.PlatformQuotaBatchDetail
+		switch batch.ActionType {
+		case models.QuotaActionSetLimits:
+			detail = s.applyPlatformQuotaPatchesForUser(ctx, batch.BatchKey, user, req.Patches)
+		case models.QuotaActionResetWindows:
+			detail = s.resetPlatformQuotasForBatchUser(ctx, batch.BatchKey, user, req.Platforms)
+		default:
+			detail = models.PlatformQuotaBatchDetail{
+				DetailKey:        fmt.Sprintf("%s:%d", batch.BatchKey, user.ID),
+				UpstreamUserID:   user.ID,
+				Email:            strings.TrimSpace(user.Email),
+				Username:         strings.TrimSpace(user.Username),
+				Status:           models.ItemStatusFailed,
+				BeforeQuotasJSON: "[]",
+				AfterQuotasJSON:  "[]",
+				ResultDetailJSON: "[]",
+				ErrorMessage:     "unsupported quota action_type",
+				CreatedAt:        s.now(),
+			}
+		}
+		detail.BatchID = batch.ID
 		if err := s.insertPlatformQuotaBatchDetail(persistCtx, detail); err != nil {
-			return nil, err
+			return s.finalizeFailedPlatformQuotaBatch(persistCtx, batch, err)
 		}
 		switch detail.Status {
 		case models.ItemStatusSuccess:
@@ -226,6 +486,13 @@ WHERE id = ?
 			failed++
 		case models.ItemStatusSkipped:
 			skipped++
+		}
+		if _, err := s.db().ExecContext(persistCtx, `
+UPDATE platform_quota_batches
+SET succeeded_users = ?, failed_users = ?, skipped_users = ?
+WHERE id = ?
+`, succeeded, failed, skipped, batch.ID); err != nil {
+			return s.finalizeFailedPlatformQuotaBatch(persistCtx, batch, err)
 		}
 	}
 
@@ -243,29 +510,68 @@ WHERE id = ?
 UPDATE platform_quota_batches
 SET total_users = ?, matched_users = ?, succeeded_users = ?, failed_users = ?, skipped_users = ?, status = ?, completed_at = ?
 WHERE id = ?
-`, totalUsers, matchedUsers, succeeded, failed, skipped, status, formatTime(completedAt), batchID); err != nil {
-		return nil, err
+`, totalUsers, matchedUsers, succeeded, failed, skipped, status, formatTime(completedAt), batch.ID); err != nil {
+		return s.finalizeFailedPlatformQuotaBatch(persistCtx, batch, err)
 	}
 
-	batch, err := s.GetPlatformQuotaBatch(persistCtx, batchID)
+	finalBatch, err := s.GetPlatformQuotaBatch(persistCtx, batch.ID)
 	if err != nil {
-		return nil, err
+		return err
 	}
+
+	var summary string
+	if batch.ActionType == models.QuotaActionSetLimits {
+		platforms := make([]string, 0, len(req.Patches))
+		for _, p := range req.Patches {
+			platforms = append(platforms, p.Platform)
+		}
+		summary = fmt.Sprintf("批量设置平台限额（%s）：匹配%d人，成功%d，失败%d", strings.Join(platforms, ","), finalBatch.MatchedUsers, finalBatch.SucceededUsers, finalBatch.FailedUsers)
+	} else {
+		scopeLabel := "全部已配置平台"
+		if len(req.Platforms) > 0 {
+			scopeLabel = strings.Join(req.Platforms, ",")
+		}
+		summary = fmt.Sprintf("批量重置平台限额（%s）：匹配%d人，成功%d，跳过%d，失败%d", scopeLabel, finalBatch.MatchedUsers, finalBatch.SucceededUsers, finalBatch.SkippedUsers, finalBatch.FailedUsers)
+	}
+
 	s.recordAuditBestEffort(persistCtx, BalanceMgmtAuditInput{
 		Category:     models.AuditCategoryPlatformQuota,
-		Action:       actionType,
+		Action:       batch.ActionType,
 		ActorType:    models.AuditActorAdmin,
-		ActorID:      operator.User.ID,
-		ActorLabel:   actorEmailOrUsername(operator),
+		ActorID:      finalBatch.OperatorUpstreamUserID,
+		ActorLabel:   finalBatch.OperatorEmail,
 		TargetType:   "platform_quota_batch",
-		TargetID:     strconv.FormatInt(batch.ID, 10),
-		TargetLabel:  batch.BatchKey,
-		Summary:      summaryFn(batch),
-		AfterJSON:    reqJSON,
+		TargetID:     strconv.FormatInt(finalBatch.ID, 10),
+		TargetLabel:  finalBatch.BatchKey,
+		Summary:      summary,
+		AfterJSON:    batch.RequestJSON,
 		Status:       auditStatus,
 		MetadataJSON: marshalJSON(map[string]any{"succeeded": succeeded, "failed": failed, "skipped": skipped}),
 	})
-	return batch, nil
+	return nil
+}
+
+func (s *Service) finalizeFailedPlatformQuotaBatch(ctx context.Context, batch *models.PlatformQuotaBatch, cause error) error {
+	completedAt := s.now()
+	_, _ = s.db().ExecContext(ctx, `
+UPDATE platform_quota_batches
+SET status = ?, error_message = ?, completed_at = ?
+WHERE id = ?
+`, models.BalanceRunStatusFailed, cause.Error(), formatTime(completedAt), batch.ID)
+	s.recordAuditBestEffort(ctx, BalanceMgmtAuditInput{
+		Category:     models.AuditCategoryPlatformQuota,
+		Action:       batch.ActionType,
+		ActorType:    models.AuditActorAdmin,
+		ActorID:      batch.OperatorUpstreamUserID,
+		ActorLabel:   batch.OperatorEmail,
+		TargetType:   "platform_quota_batch",
+		TargetID:     strconv.FormatInt(batch.ID, 10),
+		TargetLabel:  batch.BatchKey,
+		Summary:      fmt.Sprintf("平台限额批量任务(%s)拉取用户列表失败", batch.ActionType),
+		Status:       models.AuditStatusFailed,
+		ErrorMessage: cause.Error(),
+	})
+	return nil
 }
 
 func (s *Service) applyPlatformQuotaPatchesForUser(ctx context.Context, batchKey string, user sub2api.User, patches []PlatformQuotaPatch) models.PlatformQuotaBatchDetail {
@@ -490,9 +796,7 @@ func (s *Service) ListPlatformQuotaBatches(ctx context.Context, filter PlatformQ
 	offset := (page - 1) * pageSize
 	queryArgs := append(append([]any(nil), args...), pageSize, offset)
 	rows, err := s.db().QueryContext(ctx, `
-SELECT id, batch_key, action_type, request_json, operator_upstream_user_id, operator_email,
-       status, total_users, matched_users, succeeded_users, failed_users, skipped_users,
-       error_message, created_at, completed_at
+SELECT `+platformQuotaBatchSelectCols+`
 FROM platform_quota_batches
 `+whereSQL+`
 ORDER BY id DESC
@@ -531,9 +835,7 @@ func (s *Service) GetPlatformQuotaBatch(ctx context.Context, batchID int64) (*mo
 		return nil, ErrBadRequest
 	}
 	row := s.db().QueryRowContext(ctx, `
-SELECT id, batch_key, action_type, request_json, operator_upstream_user_id, operator_email,
-       status, total_users, matched_users, succeeded_users, failed_users, skipped_users,
-       error_message, created_at, completed_at
+SELECT `+platformQuotaBatchSelectCols+`
 FROM platform_quota_batches
 WHERE id = ?
 `, batchID)
@@ -617,6 +919,9 @@ func scanPlatformQuotaBatch(scanner interface{ Scan(...any) error }) (models.Pla
 	err := scanner.Scan(
 		&item.ID,
 		&item.BatchKey,
+		&item.ClientRequestID,
+		&item.RequestDigest,
+		&item.ClientIP,
 		&item.ActionType,
 		&item.RequestJSON,
 		&item.OperatorUpstreamUserID,

@@ -198,6 +198,22 @@ func setupBalanceHTTPTestRouter(t *testing.T) (*gin.Engine, *httpMockSub2API, st
 	require.NoError(t, err)
 
 	mock.currentRole = "admin"
+	svcCtx, cancelWorkers := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		svc.RunBalanceOperationLoop(svcCtx)
+	}()
+	go func() {
+		defer wg.Done()
+		svc.RunPlatformQuotaLoop(svcCtx)
+	}()
+	t.Cleanup(func() {
+		cancelWorkers()
+		wg.Wait()
+	})
+
 	return NewRouter(cfg, svc), mock, adminToken, userToken
 }
 
@@ -265,34 +281,189 @@ func TestBalanceManagementAdminHTTPRoutesAndAuth(t *testing.T) {
 	require.NoError(t, json.Unmarshal(createRuleResp.Body.Bytes(), &ruleEnv))
 	require.Positive(t, ruleEnv.Data.ID)
 
-	// Run schedule now
-	runNowResp := doAuthJSONRequest(r, http.MethodPost, fmt.Sprintf("/api/admin/balance-schedules/%d/run-now", ruleEnv.Data.ID), adminToken, ``)
-	require.Equal(t, http.StatusOK, runNowResp.Code)
+	// Run schedule now -> returns 202 Accepted immediately; verify 409 conflict & idempotent replay & async completion
+	runNowResp := doAuthJSONRequest(r, http.MethodPost, fmt.Sprintf("/api/admin/balance-schedules/%d/run-now", ruleEnv.Data.ID), adminToken, `{"client_request_id":"http-rule-req-1"}`)
+	require.Equal(t, http.StatusAccepted, runNowResp.Code)
+	var runEnv struct {
+		Code int `json:"code"`
+		Data struct {
+			ID     int64  `json:"id"`
+			Status string `json:"status"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(runNowResp.Body.Bytes(), &runEnv))
+	require.Positive(t, runEnv.Data.ID)
+
+	// Replaying with the exact same client_request_id returns the existing run instead of conflicting.
+	replayResp := doAuthJSONRequest(r, http.MethodPost, fmt.Sprintf("/api/admin/balance-schedules/%d/run-now", ruleEnv.Data.ID), adminToken, `{"client_request_id":"http-rule-req-1"}`)
+	require.Equal(t, http.StatusAccepted, replayResp.Code)
+	var replayEnv struct {
+		Data struct {
+			ID int64 `json:"id"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(replayResp.Body.Bytes(), &replayEnv))
+	require.Equal(t, runEnv.Data.ID, replayEnv.Data.ID)
+
+	require.Eventually(t, func() bool {
+		getResp := doAuthJSONRequest(r, http.MethodGet, fmt.Sprintf("/api/admin/balance-operations/runs/%d", runEnv.Data.ID), adminToken, "")
+		if getResp.Code != http.StatusOK {
+			return false
+		}
+		var env struct {
+			Data struct {
+				Status         string `json:"status"`
+				SucceededUsers int    `json:"succeeded_users"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(getResp.Body.Bytes(), &env); err != nil {
+			return false
+		}
+		return env.Data.Status == "completed" && env.Data.SucceededUsers == 2
+	}, 5*time.Second, 20*time.Millisecond)
 	require.Equal(t, 200.0, mock.users[2].Balance)
 	require.Equal(t, 200.0, mock.users[3].Balance)
 
-	// Batch set platform quotas
-	batchSetResp := doAuthJSONRequest(r, http.MethodPost, "/api/admin/platform-quotas/batch-set", adminToken, `{
+	// Sync single-user platform quota update returns 201 Created immediately; sync=true with all users rejected with 400.
+	badSyncResp := doAuthJSONRequest(r, http.MethodPost, "/api/admin/platform-quotas/batch-set", adminToken, `{
+		"sync":true,
+		"patches":[{"platform":"openai","daily":{"op":"set","value":30},"weekly":{"op":"unchanged"},"monthly":{"op":"unchanged"}}],
+		"target_scope":"all"
+	}`)
+	require.Equal(t, http.StatusBadRequest, badSyncResp.Code)
+
+	syncSetResp := doAuthJSONRequest(r, http.MethodPost, "/api/admin/platform-quotas/batch-set", adminToken, `{
+		"sync":true,
 		"patches":[{"platform":"openai","daily":{"op":"set","value":30},"weekly":{"op":"unchanged"},"monthly":{"op":"unchanged"}}],
 		"target_scope":"selected",
 		"selected_user_ids":[2]
 	}`)
-	require.Equal(t, http.StatusCreated, batchSetResp.Code)
+	require.Equal(t, http.StatusCreated, syncSetResp.Code)
 	require.Equal(t, 30.0, *mock.quotas[2][0].DailyLimitUSD)
+
+	// Async platform quota batch returns 202 Accepted and completes via worker + GET /batches/:id
+	asyncResetResp := doAuthJSONRequest(r, http.MethodPost, "/api/admin/platform-quotas/batch-reset", adminToken, `{
+		"client_request_id":"http-pq-reset-1",
+		"platforms":["openai"],
+		"target_scope":"selected",
+		"selected_user_ids":[2]
+	}`)
+	require.Equal(t, http.StatusAccepted, asyncResetResp.Code)
+	var batchEnv struct {
+		Data struct {
+			ID int64 `json:"id"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(asyncResetResp.Body.Bytes(), &batchEnv))
+	require.Eventually(t, func() bool {
+		getBatchResp := doAuthJSONRequest(r, http.MethodGet, fmt.Sprintf("/api/admin/platform-quotas/batches/%d", batchEnv.Data.ID), adminToken, "")
+		if getBatchResp.Code != http.StatusOK {
+			return false
+		}
+		var env struct {
+			Data struct {
+				Status         string `json:"status"`
+				SucceededUsers int    `json:"succeeded_users"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(getBatchResp.Body.Bytes(), &env); err != nil {
+			return false
+		}
+		return env.Data.Status == "completed" && env.Data.SucceededUsers == 1
+	}, 5*time.Second, 20*time.Millisecond)
 
 	// Query single user's platform quotas
 	userQuotaResp := doAuthJSONRequest(r, http.MethodGet, "/api/admin/balance-mgmt/users/2/platform-quotas", adminToken, "")
 	require.Equal(t, http.StatusOK, userQuotaResp.Code)
 	require.Contains(t, userQuotaResp.Body.String(), `"daily_limit_usd":30`)
 
-	// Query audit logs (verify client_ip populated & invalid numeric queries rejected)
+	// Query audit logs (verify client_ip preserved across async worker & invalid numeric queries rejected)
 	auditResp := doAuthJSONRequest(r, http.MethodGet, "/api/admin/balance-mgmt/audit-logs?page=1&page_size=20", adminToken, "")
 	require.Equal(t, http.StatusOK, auditResp.Code)
 	require.Contains(t, auditResp.Body.String(), `"create_rule"`)
+	require.Contains(t, auditResp.Body.String(), `"execute_run"`)
 	require.Contains(t, auditResp.Body.String(), `"set_limits"`)
+	require.Contains(t, auditResp.Body.String(), `"reset_windows"`)
 	require.Contains(t, auditResp.Body.String(), `"client_ip":"192.0.2.1"`)
 
 	require.Equal(t, http.StatusBadRequest, doAuthJSONRequest(r, http.MethodGet, "/api/admin/balance-operations/runs?rule_id=abc", adminToken, "").Code)
+	require.Equal(t, http.StatusNotFound, doAuthJSONRequest(r, http.MethodGet, "/api/admin/balance-operations/runs/9999", adminToken, "").Code)
 	require.Equal(t, http.StatusNotFound, doAuthJSONRequest(r, http.MethodGet, "/api/admin/balance-operations/runs/9999/details", adminToken, "").Code)
+	require.Equal(t, http.StatusNotFound, doAuthJSONRequest(r, http.MethodGet, "/api/admin/platform-quotas/batches/9999", adminToken, "").Code)
 	require.Equal(t, http.StatusNotFound, doAuthJSONRequest(r, http.MethodGet, "/api/admin/platform-quotas/batches/9999/details", adminToken, "").Code)
+}
+
+func TestBalanceMgmtHTTPAsyncConflictReturns409(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store, err := db.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	require.NoError(t, store.Migrate(context.Background()))
+
+	mock := newHTTPMockSub2API()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+	blockingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/balance") {
+			enteredOnce.Do(func() { close(entered) })
+			<-release
+		}
+		mock.handler().ServeHTTP(w, req)
+	}))
+	defer blockingSrv.Close()
+
+	cfg := &config.RuntimeConfig{}
+	cfg.Session.CookieSecret = "test-cookie-secret"
+	svc := app.New(cfg, store, sub2api.NewClient(blockingSrv.URL, "admin-key"), mail.New(mail.Config{}))
+	adminSess, err := svc.LoginWithAccessToken(context.Background(), "admin-token", nil)
+	require.NoError(t, err)
+	adminToken, err := sessionTokenFor(cfg.Session.CookieSecret, adminSess.Session.ID)
+	require.NoError(t, err)
+
+	loopCtx, cancelLoop := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		svc.RunBalanceOperationLoop(loopCtx)
+	}()
+	t.Cleanup(func() {
+		cancelLoop()
+		wg.Wait()
+	})
+
+	r := NewRouter(cfg, svc)
+	firstResp := doAuthJSONRequest(r, http.MethodPost, "/api/admin/balance-operations/run", adminToken, `{
+		"client_request_id":"adhoc-lock-1",
+		"mode":"add",
+		"amount":10,
+		"target_scope":"selected",
+		"selected_user_ids":[2]
+	}`)
+	require.Equal(t, http.StatusAccepted, firstResp.Code)
+	<-entered
+
+	// Concurrent manual submission with a different client_request_id is rejected with 409 Conflict
+	conflictResp := doAuthJSONRequest(r, http.MethodPost, "/api/admin/balance-operations/run", adminToken, `{
+		"client_request_id":"adhoc-lock-2",
+		"mode":"add",
+		"amount":10,
+		"target_scope":"selected",
+		"selected_user_ids":[3]
+	}`)
+	require.Equal(t, http.StatusConflict, conflictResp.Code)
+	require.Contains(t, conflictResp.Body.String(), `"balance_operation_in_progress"`)
+
+	close(release)
+	var firstEnv struct {
+		Data struct {
+			ID int64 `json:"id"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(firstResp.Body.Bytes(), &firstEnv))
+	require.Eventually(t, func() bool {
+		getResp := doAuthJSONRequest(r, http.MethodGet, fmt.Sprintf("/api/admin/balance-operations/runs/%d", firstEnv.Data.ID), adminToken, "")
+		return strings.Contains(getResp.Body.String(), `"status":"completed"`)
+	}, 5*time.Second, 20*time.Millisecond)
 }

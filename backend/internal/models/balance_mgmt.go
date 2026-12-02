@@ -19,11 +19,15 @@ const (
 	BalanceRunTriggerManualRule  = "manual_rule"
 	BalanceRunTriggerManualAdhoc = "manual_adhoc"
 
+	BalanceRunStatusPending               = "pending"
 	BalanceRunStatusRunning               = "running"
 	BalanceRunStatusCompleted             = "completed"
 	BalanceRunStatusCompletedWithFailures = "completed_with_failures"
 	BalanceRunStatusFailed                = "failed"
 	BalanceRunStatusSkippedMissed         = "skipped_missed"
+
+	BalanceRunPendingActionExecute     = "execute"
+	BalanceRunPendingActionRetryFailed = "retry_failed"
 
 	ItemStatusSuccess = "success"
 	ItemStatusFailed  = "failed"
@@ -99,9 +103,14 @@ type BalanceScheduleRule struct {
 type BalanceOperationRun struct {
 	ID                     int64      `json:"id"`
 	RunKey                 string     `json:"run_key"`
+	ClientRequestID        string     `json:"client_request_id,omitempty"`
+	RetryClientRequestID   string     `json:"retry_client_request_id,omitempty"`
+	RequestDigest          string     `json:"-"`
+	ClientIP               string     `json:"-"`
 	RuleID                 *int64     `json:"rule_id,omitempty"`
 	RuleNameSnapshot       string     `json:"rule_name_snapshot"`
 	TriggerType            string     `json:"trigger_type"`
+	PendingAction          string     `json:"pending_action,omitempty"`
 	Mode                   string     `json:"mode"`
 	Amount                 float64    `json:"amount"`
 	Note                   string     `json:"note"`
@@ -152,6 +161,9 @@ type BalanceOperationRunDetail struct {
 type PlatformQuotaBatch struct {
 	ID                     int64      `json:"id"`
 	BatchKey               string     `json:"batch_key"`
+	ClientRequestID        string     `json:"client_request_id,omitempty"`
+	RequestDigest          string     `json:"-"`
+	ClientIP               string     `json:"-"`
 	ActionType             string     `json:"action_type"`
 	RequestJSON            string     `json:"request_json"`
 	OperatorUpstreamUserID int64      `json:"operator_upstream_user_id"`

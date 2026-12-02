@@ -151,6 +151,10 @@ func writeCreated(c *gin.Context, data any) {
 	c.JSON(http.StatusCreated, Response{Code: 0, Message: "success", Data: data})
 }
 
+func writeAccepted(c *gin.Context, data any) {
+	c.JSON(http.StatusAccepted, Response{Code: 0, Message: "success", Data: data})
+}
+
 func writeError(c *gin.Context, status int, message string) {
 	c.JSON(status, Response{Code: status, Message: message})
 }

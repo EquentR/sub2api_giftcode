@@ -6,9 +6,13 @@ import { test } from 'node:test'
 
 import {
   buildPlatformQuotaPatchPayload,
+  computeBatchProgressPercent,
   detectBrowserTimezone,
   formatBalanceModeLabel,
   formatScheduleSummary,
+  generateClientRequestID,
+  getProcessedUserCount,
+  isAsyncActiveStatus,
   PLATFORM_LABELS,
 } from '../src/utils/balanceMgmt.ts'
 
@@ -124,6 +128,22 @@ test('balance management and OA integration routes and views wire expected contr
   assert.match(balViewSource, /auditFilter\.timeRange/)
   assert.match(balViewSource, /daily_window_resets_at/)
   assert.match(balViewSource, /notifyBatchOutcome/)
+  assert.match(balViewSource, /trackedBalanceRun/)
+  assert.match(balViewSource, /trackedQuotaBatch/)
+  assert.match(balViewSource, /balance_operation_in_progress/)
+  assert.match(balViewSource, /platform_quota_batch_in_progress/)
+  assert.match(balViewSource, /discoverActiveBalanceRun/)
+  assert.match(balViewSource, /discoverActiveQuotaBatch/)
+  assert.match(balViewSource, /runsListReqSeq/)
+  assert.match(balViewSource, /runDetailsReqSeq/)
+  assert.match(balViewSource, /resettingUserId/)
+  assert.match(balViewSource, /sync:\s*true/)
+  assert.match(balViewSource, /onBeforeUnmount/)
+
+  const apiSource = readSource('../src/api/balanceMgmt.ts')
+  assert.match(apiSource, /getBalanceOperationRun/)
+  assert.match(apiSource, /getPlatformQuotaBatch/)
+  assert.match(apiSource, /client_request_id\?:\s*string/)
 
   const oaViewSource = readSource('../src/views/AdminOAIntegrationView.vue')
   assert.match(oaViewSource, /\/api\/external\/oa\/balance\/monthly-stats/)
@@ -131,4 +151,20 @@ test('balance management and OA integration routes and views wire expected contr
   assert.match(oaViewSource, /balance_status/)
   assert.match(oaViewSource, /quota_reset_detail_json/)
   assert.match(oaViewSource, /@closed="createdPlainSecret = ''"/)
+})
+
+test('async progress helpers track active states and percentages safely', () => {
+  assert.equal(isAsyncActiveStatus('pending'), true)
+  assert.equal(isAsyncActiveStatus('running'), true)
+  assert.equal(isAsyncActiveStatus('completed'), false)
+
+  assert.equal(getProcessedUserCount({ succeeded_users: 5, failed_users: 1, skipped_users: 2 }), 8)
+  assert.equal(computeBatchProgressPercent({ matched_users: 0, succeeded_users: 0 }), 0)
+  assert.equal(computeBatchProgressPercent({ matched_users: 10, succeeded_users: 4, failed_users: 1, skipped_users: 0 }), 50)
+  assert.equal(computeBatchProgressPercent({ matched_users: 10, succeeded_users: 15 }), 100)
+
+  const id1 = generateClientRequestID('adhoc')
+  const id2 = generateClientRequestID('adhoc')
+  assert.match(id1, /^adhoc-/)
+  assert.notEqual(id1, id2)
 })

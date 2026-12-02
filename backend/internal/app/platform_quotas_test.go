@@ -232,3 +232,146 @@ func TestBatchResetPlatformQuotasAllWindowsAndSkipUnconfigured(t *testing.T) {
 	require.Equal(t, models.ItemStatusSuccess, details[0].Status)
 	require.Equal(t, models.ItemStatusSkipped, details[1].Status)
 }
+
+func TestPlatformQuotasAsyncQueueConflictProgressAndSyncMode(t *testing.T) {
+	store, err := db.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	require.NoError(t, store.Migrate(context.Background()))
+
+	mock := &mockQuotaSub2API{
+		users: []sub2api.User{
+			{ID: 2, Email: "u2@example.com", Role: "user", Status: "active"},
+			{ID: 3, Email: "u3@example.com", Role: "user", Status: "active"},
+		},
+		quotas: map[int64][]sub2api.PlatformQuota{
+			2: {{Platform: "openai", DailyLimitUSD: ptrFloat(10)}},
+			3: {{Platform: "openai", DailyLimitUSD: ptrFloat(20)}},
+		},
+	}
+	u3Gate := make(chan struct{})
+	releaseU3 := make(chan struct{})
+	var u3Once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && r.URL.Path == "/api/v1/admin/users/3/platform-quotas" {
+			u3Once.Do(func() { close(u3Gate) })
+			<-releaseU3
+		}
+		mock.handler().ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	svc := New(nil, store, sub2api.NewClient(srv.URL, "admin-key"), nil)
+	admin := &SessionUser{User: sub2api.User{ID: 1, Email: "admin@example.com", Role: "admin"}, IsAdmin: true}
+	ctx := context.Background()
+
+	// sync=true rejected for target_scope=all or multiple users
+	_, err = svc.SubmitBatchResetPlatformQuotas(ctx, admin, BatchResetPlatformQuotasInput{
+		Sync:        true,
+		TargetScope: models.TargetScopeAll,
+	})
+	require.True(t, errors.Is(err, ErrBadRequest))
+
+	// sync=true succeeds immediately for single user when queue is idle
+	syncBatch, err := svc.SubmitBatchSetPlatformQuotas(ctx, admin, BatchSetPlatformQuotasInput{
+		Sync:            true,
+		TargetScope:     models.TargetScopeSelected,
+		SelectedUserIDs: []int64{2},
+		Patches: []PlatformQuotaPatch{
+			{Platform: "openai", Daily: PlatformLimitDimension{Op: models.QuotaOpSet, Value: ptrFloat(12)}},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, models.BalanceRunStatusCompleted, syncBatch.Status)
+	require.Equal(t, 12.0, *mock.quotas[2][0].DailyLimitUSD)
+
+	// Submit async batch for users 2 and 3
+	asyncBatch, err := svc.SubmitBatchSetPlatformQuotas(ctx, admin, BatchSetPlatformQuotasInput{
+		ClientRequestID: "pq-async-1",
+		TargetScope:     models.TargetScopeSelected,
+		SelectedUserIDs: []int64{2, 3},
+		Patches: []PlatformQuotaPatch{
+			{Platform: "openai", Daily: PlatformLimitDimension{Op: models.QuotaOpSet, Value: ptrFloat(25)}},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, models.BalanceRunStatusPending, asyncBatch.Status)
+
+	// Replay same client_request_id succeeds idempotently
+	replayBatch, err := svc.SubmitBatchSetPlatformQuotas(ctx, admin, BatchSetPlatformQuotasInput{
+		ClientRequestID: "pq-async-1",
+		TargetScope:     models.TargetScopeSelected,
+		SelectedUserIDs: []int64{2, 3},
+		Patches: []PlatformQuotaPatch{
+			{Platform: "openai", Daily: PlatformLimitDimension{Op: models.QuotaOpSet, Value: ptrFloat(25)}},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, asyncBatch.ID, replayBatch.ID)
+
+	// Concurrent quota reset/sync blocked with ErrConflict while async batch is active
+	_, conflictErr := svc.SubmitBatchResetPlatformQuotas(ctx, admin, BatchResetPlatformQuotasInput{
+		Sync:            true,
+		TargetScope:     models.TargetScopeSelected,
+		SelectedUserIDs: []int64{2},
+	})
+	require.True(t, errors.Is(conflictErr, ErrConflict))
+	require.Equal(t, "platform_quota_batch_in_progress", StableReason(conflictErr))
+
+	// Process async batch, pause mid-batch right on user 3 and verify live progress == 1/2
+	procErrCh := make(chan error, 1)
+	go func() {
+		procErrCh <- svc.ProcessPendingPlatformQuotaBatches(ctx)
+	}()
+	<-u3Gate
+
+	midBatch, err := svc.GetPlatformQuotaBatch(ctx, asyncBatch.ID)
+	require.NoError(t, err)
+	require.Equal(t, models.BalanceRunStatusRunning, midBatch.Status)
+	require.Equal(t, 2, midBatch.MatchedUsers)
+	require.Equal(t, 1, midBatch.SucceededUsers)
+
+	close(releaseU3)
+	require.NoError(t, <-procErrCh)
+
+	finalBatch, err := svc.GetPlatformQuotaBatch(ctx, asyncBatch.ID)
+	require.NoError(t, err)
+	require.Equal(t, models.BalanceRunStatusCompleted, finalBatch.Status)
+	require.Equal(t, 2, finalBatch.SucceededUsers)
+	require.Equal(t, 25.0, *mock.quotas[2][0].DailyLimitUSD)
+	require.Equal(t, 25.0, *mock.quotas[3][0].DailyLimitUSD)
+
+	// Reusing client_request_id with mismatched payload/action returns ErrConflict(client_request_id_conflict)
+	_, mismatchErr := svc.SubmitBatchResetPlatformQuotas(ctx, admin, BatchResetPlatformQuotasInput{
+		ClientRequestID: "pq-async-1",
+		TargetScope:     models.TargetScopeAll,
+	})
+	require.True(t, errors.Is(mismatchErr, ErrConflict))
+	require.Equal(t, "client_request_id_conflict", StableReason(mismatchErr))
+
+	// Canceled shutdown context during execution finalizes batch cleanly as failed instead of wedging 'running'
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && r.URL.Path == "/api/v1/admin/users/2/platform-quotas" {
+			cancel()
+		}
+		mock.handler().ServeHTTP(w, r)
+	}))
+	defer cancelSrv.Close()
+
+	cancelSvc := New(nil, store, sub2api.NewClient(cancelSrv.URL, "admin-key"), nil)
+	canceledBatch, err := cancelSvc.SubmitBatchSetPlatformQuotas(ctx, admin, BatchSetPlatformQuotasInput{
+		TargetScope:     models.TargetScopeSelected,
+		SelectedUserIDs: []int64{2, 3},
+		Patches: []PlatformQuotaPatch{
+			{Platform: "openai", Daily: PlatformLimitDimension{Op: models.QuotaOpSet, Value: ptrFloat(35)}},
+		},
+	})
+	require.NoError(t, err)
+	err = cancelSvc.ProcessPendingPlatformQuotaBatches(cancelCtx)
+	require.ErrorIs(t, err, context.Canceled)
+
+	afterCancel, err := cancelSvc.GetPlatformQuotaBatch(ctx, canceledBatch.ID)
+	require.NoError(t, err)
+	require.Equal(t, models.BalanceRunStatusFailed, afterCancel.Status)
+}

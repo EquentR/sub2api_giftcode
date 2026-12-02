@@ -447,7 +447,7 @@ func (s *Service) RunBalanceScheduleLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		err := s.ReconcileBalanceSchedules(ctx)
+		err := s.EnqueueDueBalanceSchedules(ctx)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("reconcile balance schedules failed: %v", err)
 		}
@@ -509,6 +509,13 @@ func (s *Service) wakeBalanceScheduler() {
 }
 
 func (s *Service) ReconcileBalanceSchedules(ctx context.Context) error {
+	if err := s.EnqueueDueBalanceSchedules(ctx); err != nil {
+		return err
+	}
+	return s.ProcessPendingBalanceOperations(ctx)
+}
+
+func (s *Service) EnqueueDueBalanceSchedules(ctx context.Context) error {
 	if s == nil || s.db() == nil {
 		return errors.New("database not configured")
 	}
@@ -635,15 +642,15 @@ WHERE id = ? AND enabled = 1 AND next_run_at = ?
 
 	res, err := tx.ExecContext(ctx, `
 INSERT OR IGNORE INTO balance_operation_runs (
-  run_key, rule_id, rule_name_snapshot, trigger_type, mode, amount, note,
+  run_key, rule_id, rule_name_snapshot, trigger_type, pending_action, mode, amount, note,
   reset_platform_quotas, reset_platforms_json, target_config_json,
   operator_upstream_user_id, operator_email, status,
   scheduled_at, started_at, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'scheduler', ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'scheduler', ?, ?, ?, ?)
 `,
-		runKey, rule.ID, rule.Name, models.BalanceRunTriggerScheduled, rule.Mode, rule.Amount, rule.Note,
+		runKey, rule.ID, rule.Name, models.BalanceRunTriggerScheduled, models.BalanceRunPendingActionExecute, rule.Mode, rule.Amount, rule.Note,
 		boolToInt(rule.ResetPlatformQuotas), marshalJSON(rule.ResetPlatforms), targetConfigJSON,
-		models.BalanceRunStatusRunning,
+		models.BalanceRunStatusPending,
 		formatTime(slot), formatTime(now), formatTime(now),
 	)
 	if err != nil {
@@ -658,11 +665,8 @@ INSERT OR IGNORE INTO balance_operation_runs (
 		return nil
 	}
 
-	runID, err := res.LastInsertId()
-	if err != nil {
-		return err
-	}
-	return s.executeClaimedBalanceRun(ctx, runID)
+	s.WakeBalanceRunWorker()
+	return nil
 }
 
 func normalizeAndValidateRuleInput(input BalanceScheduleRuleInput, now time.Time) (BalanceScheduleRuleInput, balanceScheduleSpec, error) {

@@ -10,10 +10,53 @@
           </div>
           <div class="toolbar-actions">
             <el-button :icon="Refresh" :loading="loadingSchedules" @click="refreshSchedulesTab">刷新</el-button>
-            <el-button type="warning" plain :icon="CaretRight" @click="openAdhocDialog">一次性手动下发/回收</el-button>
+            <el-button
+              type="warning"
+              plain
+              :icon="CaretRight"
+              :disabled="hasActiveBalanceRun"
+              :loading="submittingAdhoc"
+              @click="openAdhocDialog"
+            >
+              {{ hasActiveBalanceRun ? '任务执行中...' : '一次性手动下发/回收' }}
+            </el-button>
             <el-button type="primary" :icon="Plus" @click="openCreateRuleDialog">新建定时规则</el-button>
           </div>
         </div>
+
+        <el-alert
+          v-if="trackedBalanceRun && isAsyncActiveStatus(trackedBalanceRun.status)"
+          type="info"
+          :closable="false"
+          class="async-banner"
+        >
+          <template #title>
+            <div class="async-banner__head">
+              <div>
+                <strong>
+                  余额任务 #{{ trackedBalanceRun.id }}（{{ formatTriggerTypeLabel(trackedBalanceRun.trigger_type)
+                  }}{{ trackedBalanceRun.rule_name_snapshot ? ` · ${trackedBalanceRun.rule_name_snapshot}` : '' }}）
+                </strong>
+                <span class="async-banner__desc">
+                  {{
+                    trackedBalanceRun.status === 'pending'
+                      ? '排队等待后台执行中，暂不允许重复提交...'
+                      : trackedBalanceRun.pending_action === 'retry_failed'
+                        ? `重试失败项执行中：剩余待重试 ${trackedBalanceRun.failed_users} 人（已成功 ${trackedBalanceRun.succeeded_users}，跳过 ${trackedBalanceRun.skipped_users}）`
+                        : `后台执行中：已处理 ${getProcessedUserCount(trackedBalanceRun)} / ${trackedBalanceRun.matched_users}（成功 ${trackedBalanceRun.succeeded_users}，失败 ${trackedBalanceRun.failed_users}，跳过 ${trackedBalanceRun.skipped_users}）`
+                  }}
+                </span>
+              </div>
+              <el-button size="small" plain @click="openRunDetails(trackedBalanceRun)">查看实时明细</el-button>
+            </div>
+            <el-progress
+              style="margin-top: 8px"
+              :percentage="computeBatchProgressPercent(trackedBalanceRun)"
+              :indeterminate="trackedBalanceRun.status === 'pending' || trackedBalanceRun.matched_users === 0 || trackedBalanceRun.pending_action === 'retry_failed'"
+              :stroke-width="10"
+            />
+          </template>
+        </el-alert>
 
         <div v-if="rules.length === 0" class="empty-box muted">暂无定时余额规则，点击右上角“新建定时规则”开始配置。</div>
         <div v-else class="rule-cards">
@@ -32,7 +75,16 @@
               </div>
               <div class="rule-card__actions">
                 <el-switch :model-value="rule.enabled" active-text="启用" inactive-text="停用" @change="(val: unknown) => onToggleRule(rule, Boolean(val))" />
-                <el-button size="small" type="primary" plain :loading="runningRuleId === rule.id" @click="onRunRuleNow(rule)">立即执行</el-button>
+                <el-button
+                  size="small"
+                  type="primary"
+                  plain
+                  :disabled="hasActiveBalanceRun || runningRuleId !== null"
+                  :loading="runningRuleId === rule.id"
+                  @click="onRunRuleNow(rule)"
+                >
+                  立即执行
+                </el-button>
                 <el-button size="small" :icon="Edit" @click="openEditRuleDialog(rule)">编辑</el-button>
                 <el-button size="small" type="danger" plain :icon="Delete" @click="onDeleteRule(rule)">删除</el-button>
               </div>
@@ -61,6 +113,8 @@
               <el-option label="一次性执行" value="manual_adhoc" />
             </el-select>
             <el-select v-model="runFilter.status" clearable placeholder="全部状态" style="width: 140px" @change="loadRuns(1)">
+              <el-option label="待处理(排队)" value="pending" />
+              <el-option label="执行中" value="running" />
               <el-option label="已完成" value="completed" />
               <el-option label="部分失败" value="completed_with_failures" />
               <el-option label="失败" value="failed" />
@@ -109,6 +163,7 @@
                 size="small"
                 type="warning"
                 plain
+                :disabled="hasActiveBalanceRun || retryingRunId !== null"
                 :loading="retryingRunId === row.id"
                 @click="onRetryRun(row)"
               >
@@ -131,6 +186,37 @@
 
       <!-- Tab 2: 平台限额管理 -->
       <el-tab-pane label="平台限额管理" name="quotas">
+        <el-alert
+          v-if="trackedQuotaBatch && isAsyncActiveStatus(trackedQuotaBatch.status)"
+          type="info"
+          :closable="false"
+          class="async-banner"
+        >
+          <template #title>
+            <div class="async-banner__head">
+              <div>
+                <strong>
+                  限额批处理 #{{ trackedQuotaBatch.id }}（{{ trackedQuotaBatch.action_type === 'set_limits' ? '批量设置' : '批量重置' }}）
+                </strong>
+                <span class="async-banner__desc">
+                  {{
+                    trackedQuotaBatch.status === 'pending'
+                      ? '排队等待后台执行中，暂不允许重复提交限额操作...'
+                      : `后台执行中：已处理 ${getProcessedUserCount(trackedQuotaBatch)} / ${trackedQuotaBatch.matched_users}（成功 ${trackedQuotaBatch.succeeded_users}，失败 ${trackedQuotaBatch.failed_users}，跳过 ${trackedQuotaBatch.skipped_users}）`
+                  }}
+                </span>
+              </div>
+              <el-button size="small" plain @click="openQuotaBatchDetails(trackedQuotaBatch)">查看实时明细</el-button>
+            </div>
+            <el-progress
+              style="margin-top: 8px"
+              :percentage="computeBatchProgressPercent(trackedQuotaBatch)"
+              :indeterminate="trackedQuotaBatch.status === 'pending' || trackedQuotaBatch.matched_users === 0"
+              :stroke-width="10"
+            />
+          </template>
+        </el-alert>
+
         <div class="quota-grid">
           <!-- 批量设置平台限额 -->
           <div class="sub-card">
@@ -139,7 +225,14 @@
                 <div class="section-title">批量设置平台日/周/月限额（合并更新）</div>
                 <div class="muted">仅更新显式指定“设置”或“清空”的维度，保留未选平台及未修改维度的原配置；暂不支持设为 0。</div>
               </div>
-              <el-button type="primary" :loading="submittingQuotaSet" @click="submitBatchSetQuotas">执行批量设置</el-button>
+              <el-button
+                type="primary"
+                :disabled="hasActiveQuotaBatch || submittingQuotaReset"
+                :loading="submittingQuotaSet"
+                @click="submitBatchSetQuotas"
+              >
+                {{ hasActiveQuotaBatch ? '批处理执行中...' : '执行批量设置' }}
+              </el-button>
             </div>
 
             <el-form label-position="top">
@@ -195,7 +288,14 @@
                 <div class="section-title">批量/单独重置平台限额窗口</div>
                 <div class="muted">选定平台后将统一重置其日、周、月全部窗口已用额度；未配置匹配平台的用户自动跳过。</div>
               </div>
-              <el-button type="warning" :loading="submittingQuotaReset" @click="submitBatchResetQuotas">一键重置全窗口</el-button>
+              <el-button
+                type="warning"
+                :disabled="hasActiveQuotaBatch || submittingQuotaSet"
+                :loading="submittingQuotaReset"
+                @click="submitBatchResetQuotas"
+              >
+                {{ hasActiveQuotaBatch ? '批处理执行中...' : '一键重置全窗口' }}
+              </el-button>
             </div>
 
             <el-form label-position="top">
@@ -246,7 +346,16 @@
           <el-table-column label="操作" width="210" fixed="right">
             <template #default="{ row }">
               <el-button size="small" plain @click="openUserQuotaDrawer(row)">查看/管理限额</el-button>
-              <el-button size="small" type="warning" plain @click="quickResetSingleUserAllQuotas(row)">重置限额</el-button>
+              <el-button
+                size="small"
+                type="warning"
+                plain
+                :disabled="hasActiveQuotaBatch || resettingUserId !== null || resettingPlatformKey !== null"
+                :loading="resettingUserId === row.id"
+                @click="quickResetSingleUserAllQuotas(row)"
+              >
+                重置限额
+              </el-button>
             </template>
           </el-table-column>
         </el-table>
@@ -436,18 +545,25 @@
       </el-form>
       <template #footer>
         <el-button @click="adhocDialogVisible = false">取消</el-button>
-        <el-button type="danger" :loading="submittingAdhoc" @click="submitAdhocRun">确认执行</el-button>
+        <el-button type="danger" :disabled="hasActiveBalanceRun" :loading="submittingAdhoc" @click="submitAdhocRun">确认执行</el-button>
       </template>
     </el-dialog>
 
     <!-- 余额执行明细弹窗 -->
     <el-dialog v-model="runDetailDialogVisible" title="余额执行明细" width="min(980px, calc(100vw - 24px))">
       <div v-if="activeRun" style="margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px">
-        <div class="muted">批次：{{ activeRun.run_key }} · 模式：{{ formatBalanceModeLabel(activeRun.mode) }}</div>
+        <div class="muted" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+          <span>批次：{{ activeRun.run_key }} · 模式：{{ formatBalanceModeLabel(activeRun.mode) }}</span>
+          <StatusTag :status="activeRun.status" />
+          <span v-if="isAsyncActiveStatus(activeRun.status)">
+            ({{ getProcessedUserCount(activeRun) }} / {{ activeRun.matched_users }})
+          </span>
+        </div>
         <el-button
-          v-if="activeRun.failed_users > 0 && activeRun.status !== 'running'"
+          v-if="activeRun.failed_users > 0 && !isAsyncActiveStatus(activeRun.status)"
           type="warning"
           size="small"
+          :disabled="hasActiveBalanceRun || retryingRunId !== null"
           :loading="retryingRunId === activeRun.id"
           @click="onRetryRun(activeRun)"
         >
@@ -476,6 +592,13 @@
 
     <!-- 平台限额批次回放弹窗 -->
     <el-dialog v-model="quotaDetailDialogVisible" title="平台限额批次明细" width="min(920px, calc(100vw - 24px))">
+      <div v-if="activeQuotaBatch" style="margin-bottom: 12px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap" class="muted">
+        <span>批次：{{ activeQuotaBatch.batch_key }}</span>
+        <StatusTag :status="activeQuotaBatch.status" />
+        <span v-if="isAsyncActiveStatus(activeQuotaBatch.status)">
+          ({{ getProcessedUserCount(activeQuotaBatch) }} / {{ activeQuotaBatch.matched_users }})
+        </span>
+      </div>
       <el-table v-loading="loadingQuotaDetails" :data="quotaBatchDetails" stripe size="small" max-height="460">
         <el-table-column prop="email" label="邮箱" min-width="190" />
         <el-table-column label="状态" width="95">
@@ -494,7 +617,15 @@
         <div>当前账户余额：<strong>${{ Number(inspectedUser.balance).toFixed(2) }}</strong></div>
         <div style="display: flex; gap: 8px">
           <el-button size="small" :loading="loadingUserQuotas" @click="reloadInspectedUserQuotas">刷新</el-button>
-          <el-button size="small" type="warning" @click="quickResetSingleUserAllQuotas(inspectedUser)">重置全部已配置平台</el-button>
+          <el-button
+            size="small"
+            type="warning"
+            :disabled="hasActiveQuotaBatch || resettingUserId !== null || resettingPlatformKey !== null"
+            :loading="resettingUserId === inspectedUser.id"
+            @click="quickResetSingleUserAllQuotas(inspectedUser)"
+          >
+            重置全部已配置平台
+          </el-button>
         </div>
       </div>
 
@@ -522,7 +653,15 @@
         </el-table-column>
         <el-table-column label="操作" width="90">
           <template #default="{ row }">
-            <el-button size="small" plain @click="resetSingleUserSinglePlatform(inspectedUser!, row.platform)">重置</el-button>
+            <el-button
+              size="small"
+              plain
+              :disabled="hasActiveQuotaBatch || resettingUserId !== null || resettingPlatformKey !== null"
+              :loading="resettingPlatformKey === `${inspectedUser!.id}:${row.platform}`"
+              @click="resetSingleUserSinglePlatform(inspectedUser!, row.platform)"
+            >
+              重置
+            </el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -567,7 +706,7 @@
           </div>
         </el-form-item>
         <el-form-item>
-          <el-button type="primary" :loading="savingSingleUserQuota" @click="submitSingleUserQuotaPatch">应用到该用户</el-button>
+          <el-button type="primary" :disabled="hasActiveQuotaBatch" :loading="savingSingleUserQuota" @click="submitSingleUserQuotaPatch">应用到该用户</el-button>
         </el-form-item>
       </el-form>
     </el-drawer>
@@ -595,7 +734,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { CaretRight, Delete, Edit, Plus, Refresh, Search } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import AppLayout from '@/components/AppLayout.vue'
@@ -607,6 +746,8 @@ import {
   batchSetPlatformQuotas,
   createBalanceScheduleRule,
   deleteBalanceScheduleRule,
+  getBalanceOperationRun,
+  getPlatformQuotaBatch,
   getUserPlatformQuotas,
   listBalanceMgmtAuditLogs,
   listBalanceMgmtUsers,
@@ -633,11 +774,15 @@ import {
 } from '@/api/balanceMgmt'
 import {
   buildPlatformQuotaPatchPayload,
+  computeBatchProgressPercent,
   detectBrowserTimezone,
   formatBalanceModeLabel,
   formatDateTime,
   formatScheduleSummary,
   formatTriggerTypeLabel,
+  generateClientRequestID,
+  getProcessedUserCount,
+  isAsyncActiveStatus,
   platformDisplayName,
   todayDateString,
   type PlatformQuotaFormRow,
@@ -715,8 +860,41 @@ const filteredUsers = computed(() => {
 
 const quotaBatchesPage = ref<PaginatedResult<PlatformQuotaBatch>>({ items: [], total: 0, page: 1, page_size: 10, pages: 0 })
 const quotaDetailDialogVisible = ref(false)
+const activeQuotaBatch = ref<PlatformQuotaBatch | null>(null)
 const quotaBatchDetails = ref<PlatformQuotaBatchDetail[]>([])
 const loadingQuotaDetails = ref(false)
+
+// Async tracking & duplicate submission prevention
+const trackedBalanceRun = ref<BalanceOperationRun | null>(null)
+const trackedQuotaBatch = ref<PlatformQuotaBatch | null>(null)
+const hasActiveBalanceRun = computed(() => isAsyncActiveStatus(trackedBalanceRun.value?.status))
+const hasActiveQuotaBatch = computed(() => isAsyncActiveStatus(trackedQuotaBatch.value?.status))
+const adhocClientRequestID = ref('')
+const quotaSetClientRequestID = ref(generateClientRequestID('qset'))
+const quotaResetClientRequestID = ref(generateClientRequestID('qreset'))
+const resettingUserId = ref<number | null>(null)
+const resettingPlatformKey = ref<string | null>(null)
+let pollTimer: number | undefined
+let pollInFlight = false
+let runsListReqSeq = 0
+let batchesListReqSeq = 0
+let runDetailsReqSeq = 0
+let quotaDetailsReqSeq = 0
+let userQuotasReqSeq = 0
+
+watch([adhocForm, adhocTargetModel], () => {
+  if (adhocDialogVisible.value) {
+    adhocClientRequestID.value = generateClientRequestID('adhoc')
+  }
+}, { deep: true })
+
+watch([quotaPatchRows, quotaSetTarget], () => {
+  quotaSetClientRequestID.value = generateClientRequestID('qset')
+}, { deep: true })
+
+watch([quotaResetPlatforms, quotaResetTarget], () => {
+  quotaResetClientRequestID.value = generateClientRequestID('qreset')
+}, { deep: true })
 
 // Single user quota drawer
 const userQuotaDrawerVisible = ref(false)
@@ -779,6 +957,12 @@ async function loadUsers() {
     const res = await listBalanceMgmtUsers()
     users.value = res.users ?? []
     allowedPlatforms.value = res.allowed_platforms ?? []
+    if (inspectedUser.value) {
+      const updated = users.value.find((u) => u.id === inspectedUser.value?.id)
+      if (updated) {
+        inspectedUser.value = updated
+      }
+    }
   } catch (err: any) {
     ElMessage.error(err?.message || '加载用户列表失败')
   } finally {
@@ -798,24 +982,230 @@ async function loadSchedules() {
 }
 
 async function loadRuns(page = 1) {
+  const seq = ++runsListReqSeq
   try {
-    runsPage.value = await listBalanceOperationRuns({
+    const res = await listBalanceOperationRuns({
       trigger_type: runFilter.trigger_type || undefined,
       status: runFilter.status || undefined,
       page,
       page_size: 10,
     })
+    if (seq !== runsListReqSeq) {
+      return
+    }
+    runsPage.value = res
+    if (!hasActiveBalanceRun.value) {
+      const active = res.items.find((item) => isAsyncActiveStatus(item.status))
+      if (active) {
+        trackedBalanceRun.value = active
+        ensurePolling()
+      }
+    }
   } catch (err: any) {
     ElMessage.error(err?.message || '加载执行批次失败')
   }
 }
 
 async function loadQuotaBatches(page = 1) {
+  const seq = ++batchesListReqSeq
   try {
-    quotaBatchesPage.value = await listPlatformQuotaBatches({ page, page_size: 10 })
+    const res = await listPlatformQuotaBatches({ page, page_size: 10 })
+    if (seq !== batchesListReqSeq) {
+      return
+    }
+    quotaBatchesPage.value = res
+    if (!hasActiveQuotaBatch.value) {
+      const active = res.items.find((item) => isAsyncActiveStatus(item.status))
+      if (active) {
+        trackedQuotaBatch.value = active
+        ensurePolling()
+      }
+    }
   } catch (err: any) {
     ElMessage.error(err?.message || '加载限额批次失败')
   }
+}
+
+async function discoverActiveBalanceRun() {
+  try {
+    const res = await listBalanceOperationRuns({ page: 1, page_size: 10 })
+    const active = res.items.find((item) => isAsyncActiveStatus(item.status))
+    if (active) {
+      trackedBalanceRun.value = active
+      ensurePolling()
+    }
+    if (!runFilter.trigger_type && !runFilter.status && (runsPage.value.page || 1) === 1) {
+      runsPage.value = res
+    } else {
+      await loadRuns(runsPage.value.page || 1)
+    }
+  } catch {
+    // Ignore transient discovery error
+  }
+}
+
+async function discoverActiveQuotaBatch() {
+  try {
+    const res = await listPlatformQuotaBatches({ page: 1, page_size: 10 })
+    const active = res.items.find((item) => isAsyncActiveStatus(item.status))
+    if (active) {
+      trackedQuotaBatch.value = active
+      ensurePolling()
+    }
+    if ((quotaBatchesPage.value.page || 1) === 1) {
+      quotaBatchesPage.value = res
+    } else {
+      await loadQuotaBatches(quotaBatchesPage.value.page || 1)
+    }
+  } catch {
+    // Ignore transient discovery error
+  }
+}
+
+function stopPolling() {
+  if (pollTimer !== undefined) {
+    window.clearInterval(pollTimer)
+    pollTimer = undefined
+  }
+}
+
+function ensurePolling() {
+  if (!hasActiveBalanceRun.value && !hasActiveQuotaBatch.value) {
+    stopPolling()
+    return
+  }
+  if (pollTimer !== undefined) {
+    return
+  }
+  pollTimer = window.setInterval(() => {
+    void pollActiveTasksTick()
+  }, 1500)
+}
+
+async function pollBalanceRunTick() {
+  const runningBalance = trackedBalanceRun.value
+  if (!runningBalance || !isAsyncActiveStatus(runningBalance.status)) {
+    return
+  }
+  const freshRun = await getBalanceOperationRun(runningBalance.id)
+  if (runDetailDialogVisible.value && activeRun.value?.id === freshRun.id) {
+    const detailSeq = ++runDetailsReqSeq
+    activeRun.value = freshRun
+    const details = await listBalanceOperationRunDetails(freshRun.id)
+    if (detailSeq === runDetailsReqSeq && runDetailDialogVisible.value && activeRun.value?.id === freshRun.id) {
+      runDetails.value = details
+    }
+  }
+  if (isAsyncActiveStatus(freshRun.status)) {
+    trackedBalanceRun.value = freshRun
+    await loadRuns(runsPage.value.page || 1)
+    return
+  }
+  trackedBalanceRun.value = null
+  notifyBatchOutcome(freshRun, formatTriggerTypeLabel(freshRun.trigger_type))
+  const tasks: Promise<unknown>[] = [
+    loadUsers(),
+    loadSchedules(),
+    loadRuns(runsPage.value.page || 1),
+    loadAuditLogs(auditFilter.page || 1),
+  ]
+  if (freshRun.reset_platform_quotas && userQuotaDrawerVisible.value && inspectedUser.value) {
+    tasks.push(reloadInspectedUserQuotas())
+  }
+  await Promise.all(tasks)
+}
+
+async function pollQuotaBatchTick() {
+  const runningBatch = trackedQuotaBatch.value
+  if (!runningBatch || !isAsyncActiveStatus(runningBatch.status)) {
+    return
+  }
+  const freshBatch = await getPlatformQuotaBatch(runningBatch.id)
+  if (quotaDetailDialogVisible.value && activeQuotaBatch.value?.id === freshBatch.id) {
+    const detailSeq = ++quotaDetailsReqSeq
+    activeQuotaBatch.value = freshBatch
+    const details = await listPlatformQuotaBatchDetails(freshBatch.id)
+    if (detailSeq === quotaDetailsReqSeq && quotaDetailDialogVisible.value && activeQuotaBatch.value?.id === freshBatch.id) {
+      quotaBatchDetails.value = details
+    }
+  }
+  if (isAsyncActiveStatus(freshBatch.status)) {
+    trackedQuotaBatch.value = freshBatch
+    await loadQuotaBatches(quotaBatchesPage.value.page || 1)
+    return
+  }
+  trackedQuotaBatch.value = null
+  notifyBatchOutcome(freshBatch, freshBatch.action_type === 'set_limits' ? '平台限额设置' : '平台限额重置')
+  const tasks: Promise<unknown>[] = [
+    loadQuotaBatches(quotaBatchesPage.value.page || 1),
+    loadAuditLogs(auditFilter.page || 1),
+  ]
+  if (userQuotaDrawerVisible.value && inspectedUser.value) {
+    tasks.push(reloadInspectedUserQuotas())
+  }
+  await Promise.all(tasks)
+}
+
+async function pollActiveTasksTick() {
+  if (pollInFlight) {
+    return
+  }
+  if (!hasActiveBalanceRun.value && !hasActiveQuotaBatch.value) {
+    stopPolling()
+    return
+  }
+  pollInFlight = true
+  try {
+    await Promise.allSettled([pollBalanceRunTick(), pollQuotaBatchTick()])
+  } finally {
+    pollInFlight = false
+    if (!hasActiveBalanceRun.value && !hasActiveQuotaBatch.value) {
+      stopPolling()
+    }
+  }
+}
+
+function startTrackingBalanceRun(run: BalanceOperationRun, label: string) {
+  if (!isAsyncActiveStatus(run.status)) {
+    notifyBatchOutcome(run, label)
+    void refreshSchedulesTab()
+    return
+  }
+  trackedBalanceRun.value = run
+  ElMessage.info(`${label}已提交，正在后台执行`)
+  ensurePolling()
+  void loadRuns(1)
+}
+
+function startTrackingQuotaBatch(batch: PlatformQuotaBatch, label: string) {
+  if (!isAsyncActiveStatus(batch.status)) {
+    notifyBatchOutcome(batch, label)
+    void Promise.all([loadQuotaBatches(1), loadAuditLogs(auditFilter.page || 1)])
+    return
+  }
+  trackedQuotaBatch.value = batch
+  ElMessage.info(`${label}已提交，正在后台执行`)
+  ensurePolling()
+  void loadQuotaBatches(1)
+}
+
+function showAsyncConflictOrError(err: any, fallback: string) {
+  const reason = err?.reason
+  if (reason === 'balance_operation_in_progress') {
+    ElMessage.warning('已有余额任务正在后台执行，请等待完成后再提交')
+    void discoverActiveBalanceRun()
+    return
+  }
+  if (reason === 'platform_quota_batch_in_progress') {
+    ElMessage.warning('已有平台限额批处理正在后台执行，请等待完成后再提交')
+    void discoverActiveQuotaBatch()
+    return
+  }
+  if (reason === 'client_request_id_conflict') {
+    ElMessage.warning('请求标识冲突，请刷新后重试')
+    return
+  }
+  ElMessage.error(err?.message || fallback)
 }
 
 async function loadAuditLogs(page = 1) {
@@ -974,11 +1364,12 @@ async function onRunRuleNow(rule: BalanceScheduleRule) {
   }
   runningRuleId.value = rule.id
   try {
-    const run = await runBalanceScheduleRuleNow(rule.id)
-    notifyBatchOutcome(run, '规则执行')
-    await refreshSchedulesTab()
+    const run = await runBalanceScheduleRuleNow(rule.id, {
+      client_request_id: generateClientRequestID(`rule-${rule.id}`),
+    })
+    startTrackingBalanceRun(run, `规则「${rule.name}」`)
   } catch (err: any) {
-    ElMessage.error(err?.message || '执行失败')
+    showAsyncConflictOrError(err, '执行失败')
   } finally {
     runningRuleId.value = null
   }
@@ -991,6 +1382,7 @@ function openAdhocDialog() {
   adhocForm.reset_platform_quotas = false
   adhocForm.reset_platforms = []
   adhocTargetModel.value = defaultTargetConfig()
+  adhocClientRequestID.value = generateClientRequestID('adhoc')
   adhocDialogVisible.value = true
 }
 
@@ -998,6 +1390,7 @@ async function submitAdhocRun() {
   submittingAdhoc.value = true
   try {
     const run = await runAdhocBalanceOperation({
+      client_request_id: adhocClientRequestID.value || generateClientRequestID('adhoc'),
       mode: adhocForm.mode,
       amount: adhocForm.mode === 'reclaim_zero' ? 0 : Number(adhocForm.amount),
       note: adhocForm.note.trim(),
@@ -1005,42 +1398,60 @@ async function submitAdhocRun() {
       reset_platform_quotas: adhocForm.reset_platform_quotas,
       reset_platforms: adhocForm.reset_platform_quotas ? adhocForm.reset_platforms : [],
     })
-    notifyBatchOutcome(run, '一次性执行')
+    adhocClientRequestID.value = ''
     adhocDialogVisible.value = false
-    await refreshSchedulesTab()
+    startTrackingBalanceRun(run, '一次性手动执行')
   } catch (err: any) {
-    ElMessage.error(err?.message || '执行失败')
+    showAsyncConflictOrError(err, '执行失败')
   } finally {
     submittingAdhoc.value = false
   }
 }
 
 async function openRunDetails(run: BalanceOperationRun) {
+  const detailSeq = ++runDetailsReqSeq
   activeRun.value = run
   runDetails.value = []
   loadingRunDetails.value = true
   runDetailDialogVisible.value = true
   try {
-    runDetails.value = await listBalanceOperationRunDetails(run.id)
+    const [freshRun, details] = await Promise.all([
+      getBalanceOperationRun(run.id),
+      listBalanceOperationRunDetails(run.id),
+    ])
+    if (detailSeq !== runDetailsReqSeq || !runDetailDialogVisible.value || activeRun.value?.id !== run.id) {
+      return
+    }
+    activeRun.value = freshRun
+    runDetails.value = details
   } catch (err: any) {
-    ElMessage.error(err?.message || '加载执行明细失败')
+    if (detailSeq === runDetailsReqSeq) {
+      ElMessage.error(err?.message || '加载执行明细失败')
+    }
   } finally {
-    loadingRunDetails.value = false
+    if (detailSeq === runDetailsReqSeq) {
+      loadingRunDetails.value = false
+    }
   }
 }
 
 async function onRetryRun(run: BalanceOperationRun) {
   retryingRunId.value = run.id
   try {
-    const updated = await retryFailedBalanceOperationRun(run.id)
-    activeRun.value = updated
-    if (runDetailDialogVisible.value) {
-      runDetails.value = await listBalanceOperationRunDetails(run.id)
+    const updated = await retryFailedBalanceOperationRun(run.id, {
+      client_request_id: generateClientRequestID(`retry-${run.id}`),
+    })
+    if (runDetailDialogVisible.value && activeRun.value?.id === run.id) {
+      const detailSeq = ++runDetailsReqSeq
+      activeRun.value = updated
+      const details = await listBalanceOperationRunDetails(run.id)
+      if (detailSeq === runDetailsReqSeq && runDetailDialogVisible.value && activeRun.value?.id === run.id) {
+        runDetails.value = details
+      }
     }
-    notifyBatchOutcome(updated, '重试失败项')
-    await refreshSchedulesTab()
+    startTrackingBalanceRun(updated, '重试失败项')
   } catch (err: any) {
-    ElMessage.error(err?.message || '重试失败')
+    showAsyncConflictOrError(err, '重试失败')
   } finally {
     retryingRunId.value = null
   }
@@ -1071,13 +1482,14 @@ async function submitBatchSetQuotas() {
   submittingQuotaSet.value = true
   try {
     const batch = await batchSetPlatformQuotas({
+      client_request_id: quotaSetClientRequestID.value,
       patches: buildPlatformQuotaPatchPayload(quotaPatchRows.value),
       ...quotaSetTarget.value,
     })
-    notifyBatchOutcome(batch, '平台限额设置')
-    await Promise.all([loadQuotaBatches(1), loadAuditLogs(auditFilter.page || 1)])
+    quotaSetClientRequestID.value = generateClientRequestID('qset')
+    startTrackingQuotaBatch(batch, '平台限额批量设置')
   } catch (err: any) {
-    ElMessage.error(err?.message || '批量设置失败')
+    showAsyncConflictOrError(err, '批量设置失败')
   } finally {
     submittingQuotaSet.value = false
   }
@@ -1092,28 +1504,43 @@ async function submitBatchResetQuotas() {
   submittingQuotaReset.value = true
   try {
     const batch = await batchResetPlatformQuotas({
+      client_request_id: quotaResetClientRequestID.value,
       platforms: quotaResetPlatforms.value,
       ...quotaResetTarget.value,
     })
-    notifyBatchOutcome(batch, '平台限额重置')
-    await Promise.all([loadQuotaBatches(1), loadAuditLogs(auditFilter.page || 1)])
+    quotaResetClientRequestID.value = generateClientRequestID('qreset')
+    startTrackingQuotaBatch(batch, '平台限额批量重置')
   } catch (err: any) {
-    ElMessage.error(err?.message || '批量重置失败')
+    showAsyncConflictOrError(err, '批量重置失败')
   } finally {
     submittingQuotaReset.value = false
   }
 }
 
 async function openQuotaBatchDetails(batch: PlatformQuotaBatch) {
+  const detailSeq = ++quotaDetailsReqSeq
+  activeQuotaBatch.value = batch
   quotaBatchDetails.value = []
   loadingQuotaDetails.value = true
   quotaDetailDialogVisible.value = true
   try {
-    quotaBatchDetails.value = await listPlatformQuotaBatchDetails(batch.id)
+    const [freshBatch, details] = await Promise.all([
+      getPlatformQuotaBatch(batch.id),
+      listPlatformQuotaBatchDetails(batch.id),
+    ])
+    if (detailSeq !== quotaDetailsReqSeq || !quotaDetailDialogVisible.value || activeQuotaBatch.value?.id !== batch.id) {
+      return
+    }
+    activeQuotaBatch.value = freshBatch
+    quotaBatchDetails.value = details
   } catch (err: any) {
-    ElMessage.error(err?.message || '加载批次明细失败')
+    if (detailSeq === quotaDetailsReqSeq) {
+      ElMessage.error(err?.message || '加载批次明细失败')
+    }
   } finally {
-    loadingQuotaDetails.value = false
+    if (detailSeq === quotaDetailsReqSeq) {
+      loadingQuotaDetails.value = false
+    }
   }
 }
 
@@ -1129,15 +1556,24 @@ async function openUserQuotaDrawer(user: UpstreamBalanceUser) {
 }
 
 async function reloadInspectedUserQuotas() {
-  if (!inspectedUser.value) return
+  const targetUser = inspectedUser.value
+  if (!targetUser) return
+  const seq = ++userQuotasReqSeq
   loadingUserQuotas.value = true
   try {
-    const res = await getUserPlatformQuotas(inspectedUser.value.id)
+    const res = await getUserPlatformQuotas(targetUser.id)
+    if (seq !== userQuotasReqSeq || inspectedUser.value?.id !== targetUser.id) {
+      return
+    }
     inspectedUserQuotas.value = res.platform_quotas ?? []
   } catch (err: any) {
-    ElMessage.error(err?.message || '查询用户限额失败')
+    if (seq === userQuotasReqSeq) {
+      ElMessage.error(err?.message || '查询用户限额失败')
+    }
   } finally {
-    loadingUserQuotas.value = false
+    if (seq === userQuotasReqSeq) {
+      loadingUserQuotas.value = false
+    }
   }
 }
 
@@ -1147,8 +1583,10 @@ async function quickResetSingleUserAllQuotas(user: UpstreamBalanceUser) {
   } catch {
     return
   }
+  resettingUserId.value = user.id
   try {
     const batch = await batchResetPlatformQuotas({
+      sync: true,
       platforms: [],
       target_scope: 'selected',
       exclude_admin: false,
@@ -1162,13 +1600,18 @@ async function quickResetSingleUserAllQuotas(user: UpstreamBalanceUser) {
     }
     await Promise.all([loadQuotaBatches(1), loadAuditLogs(auditFilter.page || 1)])
   } catch (err: any) {
-    ElMessage.error(err?.message || '重置失败')
+    showAsyncConflictOrError(err, '重置失败')
+  } finally {
+    resettingUserId.value = null
   }
 }
 
 async function resetSingleUserSinglePlatform(user: UpstreamBalanceUser, platform: string) {
+  const key = `${user.id}:${platform}`
+  resettingPlatformKey.value = key
   try {
     const batch = await batchResetPlatformQuotas({
+      sync: true,
       platforms: [platform],
       target_scope: 'selected',
       exclude_admin: false,
@@ -1177,30 +1620,38 @@ async function resetSingleUserSinglePlatform(user: UpstreamBalanceUser, platform
       excluded_user_ids: [],
     })
     notifyBatchOutcome(batch, `${platformDisplayName(platform)} 限额重置`)
-    await reloadInspectedUserQuotas()
+    if (inspectedUser.value?.id === user.id && userQuotaDrawerVisible.value) {
+      await reloadInspectedUserQuotas()
+    }
     await Promise.all([loadQuotaBatches(1), loadAuditLogs(auditFilter.page || 1)])
   } catch (err: any) {
-    ElMessage.error(err?.message || '重置失败')
+    showAsyncConflictOrError(err, '重置失败')
+  } finally {
+    resettingPlatformKey.value = null
   }
 }
 
 async function submitSingleUserQuotaPatch() {
-  if (!inspectedUser.value) return
+  const targetUser = inspectedUser.value
+  if (!targetUser) return
   savingSingleUserQuota.value = true
   try {
     const batch = await batchSetPlatformQuotas({
+      sync: true,
       patches: buildPlatformQuotaPatchPayload([singleUserPatch]),
       target_scope: 'selected',
       exclude_admin: false,
       exclude_disabled: false,
-      selected_user_ids: [inspectedUser.value.id],
+      selected_user_ids: [targetUser.id],
       excluded_user_ids: [],
     })
     notifyBatchOutcome(batch, '用户平台限额更新')
-    await reloadInspectedUserQuotas()
+    if (inspectedUser.value?.id === targetUser.id && userQuotaDrawerVisible.value) {
+      await reloadInspectedUserQuotas()
+    }
     await Promise.all([loadQuotaBatches(1), loadAuditLogs(auditFilter.page || 1)])
   } catch (err: any) {
-    ElMessage.error(err?.message || '更新失败')
+    showAsyncConflictOrError(err, '更新失败')
   } finally {
     savingSingleUserQuota.value = false
   }
@@ -1222,12 +1673,34 @@ function prettyJSON(raw: string): string {
 onMounted(() => {
   void Promise.all([loadUsers(), loadSchedules(), loadRuns(1), loadQuotaBatches(1), loadAuditLogs(1)])
 })
+
+onBeforeUnmount(() => {
+  stopPolling()
+})
 </script>
 
 <style scoped>
 .section-title {
   font-size: 15px;
   font-weight: 700;
+}
+
+.async-banner {
+  margin-bottom: 14px;
+}
+
+.async-banner__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.async-banner__desc {
+  margin-left: 8px;
+  font-size: 13px;
+  font-weight: 400;
 }
 
 .toolbar-actions {
